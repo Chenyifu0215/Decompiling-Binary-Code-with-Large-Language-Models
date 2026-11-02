@@ -732,14 +732,21 @@ def _repair_slice_syntax(text, extra_arrays=None, extra_scalars=None):
     return _SLICE_RE.sub(repl, text)
 
 
-_QUALIFIED_NAME_RE = re.compile(r"\b[A-Za-z_]\w*(?:::[A-Za-z_]\w*)+\b")
+_QUALIFIED_NAME_RE = re.compile(
+    r"\b[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)+\b"
+)
 
 
 def sanitize_qualified_names(text):
     """Ghidra 跳转表标签 ``switchD_x::caseD_y`` / ``switchD_x::switchdataD_y``
     是 C++ 风格限定名，直接输出会报 ``expected ';' before '::'``。
-    统一把 ``::`` 替换成 ``_``，变成合法 C 标识符（配套声明/引用一并生效）。"""
-    return _QUALIFIED_NAME_RE.sub(lambda m: m.group(0).replace("::", "_"), text)
+    统一把 ``::`` 替换成 ``_``，变成合法 C 标识符（配套声明/引用一并生效）。
+
+    允许 ``::`` 前后出现换行/空白（Ghidra 对长表达式会折行），替换时一并
+    吃掉空白，``&switchD_x::\\n switchdataD_y`` -> ``&switchD_x_switchdataD_y``。"""
+    return _QUALIFIED_NAME_RE.sub(
+        lambda m: re.sub(r"\s*::\s*", "_", m.group(0)), text
+    )
 
 
 # Ghidra 有时把「数组返回类型」单独放一行，函数名在下一行（中间空行）：

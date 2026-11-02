@@ -2,7 +2,8 @@
 """decompile_gui.py - 拖拽式反编译 GUI（PySide6）
 
 拖入二进制文件即可反编译，输出目录以文件树排列、点击即可查看代码。
-支持：反编译 → 生成可编译工程 → 静态编译修复（fallback/LLM）。
+支持：并行反编译 → 复用已分析项目 → 生成可编译工程 →
+一键修复（签名 → 重建 → 类型 → 静态 → 编译），以及高级修复菜单。
 
 界面：四个可拉伸、可隐藏的界块（输入 / 文件树 / 代码 / 日志），
 支持暗色/亮色主题与自定义背景色。
@@ -11,6 +12,7 @@
     python decompile_gui.py
 """
 
+import json
 import logging
 import os
 import shutil
@@ -29,12 +31,13 @@ from PySide6.QtWidgets import (
     QTreeView, QPlainTextEdit, QLabel, QPushButton, QComboBox, QFileDialog,
     QMessageBox, QFileSystemModel, QDockWidget, QColorDialog, QDialog,
     QListWidget, QListWidgetItem, QAbstractItemView, QToolButton, QSpinBox,
+    QCheckBox, QMenu,
 )
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from decompile_binary import detect_binary_type
+from decompile_binary import detect_binary_type, find_ghidra_install
 
 
 # --------------------------------------------------------------------------- #
@@ -266,10 +269,16 @@ class MainWindow(QMainWindow):
         self.worker = None
         self._dark = True
         self._bg_color = QColor("#1e1e1e")
+        self.ghidra_dir = find_ghidra_install()
 
         self._create_central()
         self._create_docks()
+        if self.ghidra_dir:
+            self.append_log("Ghidra: %s" % self.ghidra_dir)
+        else:
+            self.append_log("未找到 Ghidra。请设置 GHIDRA_INSTALL_DIR 或放到 C:/ghidra/ghidra*")
         self._create_menus()
+        self._load_test_sets()
         self._apply_theme()
 
     # ---------------- 中央占位 ----------------
@@ -315,8 +324,17 @@ class MainWindow(QMainWindow):
         self.btn_map = QPushButton("选择 map")
         self.btn_decompile = QPushButton("反编译")
         self.btn_build = QPushButton("生成可编译工程")
-        self.btn_repair = QPushButton("静态修复")
-        self.btn_sigfix = QPushButton("签名修复")
+        self.btn_repair_all = QPushButton("一键修复")
+        self.btn_advanced = QToolButton()
+        self.btn_advanced.setText("高级修复")
+        self.btn_advanced.setPopupMode(QToolButton.InstantPopup)
+        self.advanced_menu = QMenu(self)
+        self.act_jt = self.advanced_menu.addAction("跳转表重建")
+        self.act_repair = self.advanced_menu.addAction("静态修复")
+        self.act_sigfix = self.advanced_menu.addAction("签名修复")
+        self.act_typefix = self.advanced_menu.addAction("类型修复")
+        self.act_rules = self.advanced_menu.addAction("规则修复链")
+        self.btn_advanced.setMenu(self.advanced_menu)
         self.btn_cancel = QPushButton("取消")
         self.btn_open_dir = QPushButton("打开输出目录")
         self.btn_clear = QPushButton("清除")
@@ -328,15 +346,51 @@ class MainWindow(QMainWindow):
         self.sigfix_spin.setValue(50)
         self.sigfix_spin.setToolTip("签名修复最多处理的函数数")
 
+        self.file_workers_spin = QSpinBox()
+        self.file_workers_spin.setRange(0, 32)
+        self.file_workers_spin.setValue(0)
+        self.file_workers_spin.setToolTip(
+            "多文件批量反编译时的文件级并行数；0=顺序"
+        )
+        self.decomp_workers_spin = QSpinBox()
+        self.decomp_workers_spin.setRange(0, 32)
+        self.decomp_workers_spin.setValue(0)
+        self.decomp_workers_spin.setSpecialValueText("自动")
+        self.decomp_workers_spin.setToolTip(
+            "单二进制内函数级并行反编译线程数；0=自动（最多 4），1=顺序"
+        )
+        self.llm_workers_spin = QSpinBox()
+        self.llm_workers_spin.setRange(1, 16)
+        self.llm_workers_spin.setValue(4)
+        self.llm_workers_spin.setToolTip("LLM 修复的并发请求数")
+        self.typefix_spin = QSpinBox()
+        self.typefix_spin.setRange(1, 100000)
+        self.typefix_spin.setValue(50)
+        self.typefix_spin.setToolTip("类型修复最多处理的函数数")
+        self.reuse_cb = QCheckBox("复用已分析")
+        self.reuse_cb.setChecked(True)
+        self.reuse_cb.setToolTip("复用同 MD5 的已分析 Ghidra 项目，跳过重复分析")
+        self.prescreen_cb = QCheckBox("签名预筛")
+        self.prescreen_cb.setChecked(True)
+        self.prescreen_cb.setToolTip("只对编译报 too few/many 的函数做签名修复")
+        self.verify_cb = QCheckBox("类型修复编译验证")
+        self.verify_cb.setChecked(True)
+        self.verify_cb.setToolTip("类型修复后用 make -k 验证，错误增加则回退")
+
         self.btn_decompile.setEnabled(False)
         self.btn_build.setEnabled(False)
-        self.btn_repair.setEnabled(False)
-        self.btn_sigfix.setEnabled(False)
+        self.btn_repair_all.setEnabled(False)
+        self.btn_advanced.setEnabled(False)
+        self.act_jt.setEnabled(False)
+        self.act_repair.setEnabled(False)
+        self.act_sigfix.setEnabled(False)
+        self.act_typefix.setEnabled(False)
+        self.act_rules.setEnabled(False)
         self.btn_cancel.setEnabled(False)
 
         for b in (self.btn_open, self.btn_dir, self.btn_map, self.btn_decompile,
-                  self.btn_build, self.btn_repair, self.btn_sigfix, self.btn_cancel,
-                  self.btn_open_dir, self.btn_clear):
+                  self.btn_build, self.btn_repair_all, self.btn_advanced,
+                  self.btn_cancel, self.btn_open_dir, self.btn_clear):
             btn_row.addWidget(b)
         btn_row.addWidget(QLabel(" proposer:"))
         btn_row.addWidget(self.proposer_box)
@@ -345,14 +399,47 @@ class MainWindow(QMainWindow):
         btn_row.addStretch(1)
         iv.addLayout(btn_row)
 
+        opt_row = QHBoxLayout()
+        opt_row.addWidget(QLabel("文件并行:"))
+        opt_row.addWidget(self.file_workers_spin)
+        opt_row.addWidget(QLabel("函数并行:"))
+        opt_row.addWidget(self.decomp_workers_spin)
+        opt_row.addWidget(QLabel("LLM 并行:"))
+        opt_row.addWidget(self.llm_workers_spin)
+        opt_row.addWidget(QLabel("类型修复上限:"))
+        opt_row.addWidget(self.typefix_spin)
+        opt_row.addWidget(self.reuse_cb)
+        opt_row.addWidget(self.prescreen_cb)
+        opt_row.addWidget(self.verify_cb)
+        opt_row.addStretch(1)
+        iv.addLayout(opt_row)
+
+        testset_row = QHBoxLayout()
+        self.testset_box = QComboBox()
+        self.testset_box.setMinimumWidth(320)
+        self.btn_load_testset = QPushButton("加载测试集")
+        self.btn_load_testset.setToolTip(
+            "从 ignore/local/gui_test_sets.json 加载本地大型测试语料"
+        )
+        testset_row.addWidget(QLabel("测试集:"))
+        testset_row.addWidget(self.testset_box, 1)
+        testset_row.addWidget(self.btn_load_testset)
+        testset_row.addStretch(1)
+        iv.addLayout(testset_row)
+
         self.btn_open.clicked.connect(self.on_open_file)
         self.btn_dir.clicked.connect(self.on_choose_dir)
         self.btn_map.clicked.connect(self.on_open_map)
         self.btn_clear.clicked.connect(self.clear_input)
         self.btn_decompile.clicked.connect(self.on_decompile)
         self.btn_build.clicked.connect(self.on_build)
-        self.btn_repair.clicked.connect(self.on_repair)
-        self.btn_sigfix.clicked.connect(self.on_sigfix)
+        self.btn_repair_all.clicked.connect(self.on_repair_all)
+        self.act_jt.triggered.connect(self.on_jumptables)
+        self.act_repair.triggered.connect(self.on_repair)
+        self.act_sigfix.triggered.connect(self.on_sigfix)
+        self.act_typefix.triggered.connect(self.on_typefix)
+        self.act_rules.triggered.connect(self.on_rules)
+        self.btn_load_testset.clicked.connect(self.on_load_testset)
         self.btn_cancel.clicked.connect(self.on_cancel)
         self.btn_open_dir.clicked.connect(self.on_open_dir)
 
@@ -625,10 +712,89 @@ class MainWindow(QMainWindow):
 
         self.btn_decompile.setEnabled(n > 0)
         self.btn_build.setEnabled(n == 1)
-        self.btn_repair.setEnabled(n == 1)
-        self.btn_sigfix.setEnabled(n == 1)
+        self.btn_repair_all.setEnabled(n == 1)
+        self.btn_advanced.setEnabled(n == 1)
+        self.act_jt.setEnabled(n == 1)
+        self.act_repair.setEnabled(n == 1)
+        self.act_sigfix.setEnabled(n == 1)
+        self.act_typefix.setEnabled(n == 1 and self.build_dir is not None
+                                    and Path(self.build_dir).exists())
+        self.act_rules.setEnabled(n == 1)
         if self.work_dir:
             Path(self.work_dir).mkdir(parents=True, exist_ok=True)
+
+    # ---------------- 本地测试集清单 ----------------
+    def _manifest_path(self):
+        return SCRIPT_DIR.parent / "ignore" / "local" / "gui_test_sets.json"
+
+    def _load_test_sets(self):
+        self._test_sets = {}
+        manifest = self._manifest_path()
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except Exception as e:
+            self.testset_box.addItem("未找到 gui_test_sets.json")
+            self.testset_box.setEnabled(False)
+            self.btn_load_testset.setEnabled(False)
+            self.append_log("测试集清单不可用: %s" % e)
+            return
+
+        base = Path(data.get("base") or SCRIPT_DIR.parent)
+        for item in data.get("sets", []):
+            name = item.get("name")
+            rel = item.get("path")
+            if not name or not rel:
+                continue
+            resolved = (base / rel).resolve()
+            map_path = (base / item["map"]).resolve() if item.get("map") else None
+            self._test_sets[name] = dict(item, _resolved=resolved, _map=map_path)
+            label = "%s  [%s, %s]" % (
+                name, item.get("kind", "?"), item.get("count", "?")
+            )
+            self.testset_box.addItem(label, name)
+        if self._test_sets:
+            self.append_log("已加载 %d 个测试集条目: %s"
+                            % (len(self._test_sets), manifest))
+
+    def on_load_testset(self):
+        name = self.testset_box.currentData()
+        item = self._test_sets.get(name) if isinstance(name, str) else None
+        if not item:
+            return
+        path = item.get("_resolved")
+        if path is None or not Path(path).exists():
+            QMessageBox.warning(self, "测试集", "路径不存在:\n%s" % path)
+            return
+
+        kind = item.get("kind")
+        if kind == "dataset":
+            QMessageBox.information(
+                self, "测试集",
+                "%s\n%s\n\n这是评测数据集，GUI 不能直接反编译。" % (name, path),
+            )
+            return
+
+        if kind == "directory":
+            if not Path(path).is_dir():
+                QMessageBox.warning(self, "测试集", "不是目录:\n%s" % path)
+                return
+            binaries = self._scan_binaries(path)
+            if not binaries:
+                QMessageBox.information(self, "测试集", "目录中未识别到二进制:\n%s" % path)
+                return
+            self.add_paths(binaries)
+            self.append_log("已加载测试集 %s: %d 个二进制" % (name, len(binaries)))
+            return
+
+        if not Path(path).is_file() or detect_binary_type(path) is None:
+            QMessageBox.warning(self, "测试集", "不是可识别的二进制:\n%s" % path)
+            return
+        self.add_paths([path])
+        map_path = item.get("_map")
+        if map_path and Path(map_path).exists():
+            self.map_path = str(map_path)
+            self.map_label.setText("map: " + Path(map_path).name)
+        self.append_log("已加载测试集: %s" % name)
 
     # ---------------- 任务 ----------------
     @property
@@ -656,15 +822,44 @@ class MainWindow(QMainWindow):
         self.worker.start()
 
     def _set_busy(self, busy):
-        for b in (self.btn_decompile, self.btn_build, self.btn_repair,
-                  self.btn_sigfix, self.btn_open, self.btn_dir, self.btn_map):
+        for b in (self.btn_decompile, self.btn_build, self.btn_repair_all,
+                  self.btn_advanced, self.btn_open, self.btn_dir,
+                  self.btn_map, self.btn_load_testset):
             b.setEnabled(not busy)
+        for w in (self.file_workers_spin, self.decomp_workers_spin,
+                  self.llm_workers_spin, self.typefix_spin, self.reuse_cb,
+                  self.prescreen_cb, self.verify_cb, self.proposer_box,
+                  self.sigfix_spin, self.testset_box):
+            w.setEnabled(not busy)
         self.btn_cancel.setEnabled(busy)
 
+    def _ghidra_args(self):
+        return ["--ghidra-dir", str(self.ghidra_dir)] if self.ghidra_dir else []
+
+    def _require_ghidra(self):
+        if self.ghidra_dir:
+            return True
+        QMessageBox.warning(
+            self, "提示",
+            "未找到 Ghidra。\n请设置 GHIDRA_INSTALL_DIR，"
+            "或把 Ghidra 放到 C:/ghidra/ghidra* 下。",
+        )
+        return False
+
     def on_decompile(self):
+        if not self._require_ghidra():
+            return
         cmd = [sys.executable, str(SCRIPT_DIR / "decompile_binary.py")]
         cmd += [str(p) for p in self.binary_paths]
-        cmd += ["-o", self.work_dir]
+        cmd += [
+            "-o", self.work_dir,
+            "--decompiler-workers", str(self.decomp_workers_spin.value()),
+        ]
+        if self.file_workers_spin.value() > 0:
+            cmd += ["--parallel", str(self.file_workers_spin.value())]
+        cmd += ["--reuse-project" if self.reuse_cb.isChecked()
+                else "--no-reuse-project"]
+        cmd += self._ghidra_args()
         self._start_task("decompile", cmd)
 
     def on_build(self):
@@ -676,6 +871,38 @@ class MainWindow(QMainWindow):
             cmd += ["--map", self.map_path]
         self._start_task("build", cmd)
 
+    def on_repair_all(self):
+        if len(self.binary_paths) != 1 or not self.decomp_dir:
+            QMessageBox.warning(self, "提示", "请先选择一个二进制文件")
+            return
+        if not Path(self.decomp_dir).exists():
+            QMessageBox.warning(self, "提示", "请先反编译")
+            return
+        if not self.ghidra_dir:
+            self.append_log("未找到 Ghidra：一键修复将跳过签名修复和类型修复")
+
+        cmd = [
+            sys.executable, str(SCRIPT_DIR / "repair_pipeline.py"),
+            str(self.binary_paths[0]), self.decomp_dir,
+            "--build-dir", self.build_dir,
+            "--proposer", self.proposer_box.currentText(),
+            "--max-signatures", str(self.sigfix_spin.value()),
+            "--max-types", str(self.typefix_spin.value()),
+            "--llm-workers", str(self.llm_workers_spin.value()),
+            "--decompiler-workers", str(self.decomp_workers_spin.value()),
+        ]
+        if self.map_path:
+            cmd += ["--map", self.map_path]
+        if self.ghidra_dir:
+            cmd += ["--ghidra-dir", str(self.ghidra_dir)]
+        if not self.prescreen_cb.isChecked():
+            cmd.append("--no-prescreen")
+        if not self.verify_cb.isChecked():
+            cmd.append("--no-verify-types")
+        if not self.reuse_cb.isChecked():
+            cmd.append("--no-reuse")
+        self._start_task("repair_all", cmd)
+
     def on_repair(self):
         cmd = [
             sys.executable, str(SCRIPT_DIR / "orchestrator.py"),
@@ -684,16 +911,91 @@ class MainWindow(QMainWindow):
         ]
         if self.map_path:
             cmd += ["--map", self.map_path]
+        if self.build_dir and Path(self.build_dir).exists():
+            cmd.append("--no-prepare")
         self._start_task("repair", cmd)
 
+    def on_rules(self):
+        if len(self.binary_paths) != 1 or not self.decomp_dir:
+            QMessageBox.warning(self, "提示", "请先选择一个二进制文件")
+            return
+        if not Path(self.decomp_dir).exists():
+            QMessageBox.warning(self, "提示", "请先反编译")
+            return
+        cmd = [
+            sys.executable, str(SCRIPT_DIR / "repair_pipeline.py"),
+            str(self.binary_paths[0]), self.decomp_dir,
+            "--build-dir", self.build_dir,
+            "--skip-signatures", "--skip-types", "--skip-static",
+            "--skip-jumptables",
+        ]
+        if self.map_path:
+            cmd += ["--map", self.map_path]
+        self._start_task("rules", cmd)
+
+    def on_jumptables(self):
+        if len(self.binary_paths) != 1 or not self.decomp_dir:
+            QMessageBox.warning(self, "提示", "请先选择一个二进制文件")
+            return
+        if not Path(self.decomp_dir).exists():
+            QMessageBox.warning(self, "提示", "请先反编译")
+            return
+        if not self._require_ghidra():
+            return
+        cmd = [
+            sys.executable, str(SCRIPT_DIR / "fix_jumptables.py"),
+            str(self.binary_paths[0]), self.decomp_dir,
+        ]
+        if not self.reuse_cb.isChecked():
+            cmd.append("--no-reuse")
+        cmd += self._ghidra_args()
+        self._start_task("jumptables", cmd)
+
     def on_sigfix(self):
+        if not self._require_ghidra():
+            return
         cmd = [
             sys.executable, str(SCRIPT_DIR / "fix_signatures_llm.py"),
             str(self.binary_paths[0]),
             "--max-functions", str(self.sigfix_spin.value()),
+            "--llm-workers", str(self.llm_workers_spin.value()),
+            "--decompiler-workers", str(self.decomp_workers_spin.value()),
             "-o", self.decomp_dir,
         ]
+        build_exists = bool(self.build_dir and Path(self.build_dir).exists())
+        if self.prescreen_cb.isChecked() and build_exists:
+            cmd.append("--prescreen")
+        if build_exists:
+            cmd += ["--build-dir", self.build_dir, "--verify"]
+            if self.map_path:
+                cmd += ["--map", self.map_path]
+        if not self.reuse_cb.isChecked():
+            cmd += ["--no-reuse"]
+        cmd += self._ghidra_args()
         self._start_task("sigfix", cmd)
+
+    def on_typefix(self):
+        if not self.binary_paths or not self.build_dir:
+            QMessageBox.warning(self, "提示", "请先选择一个二进制文件")
+            return
+        if not Path(self.build_dir).exists():
+            QMessageBox.warning(self, "提示", "请先生成可编译工程")
+            return
+        if not self._require_ghidra():
+            return
+        cmd = [
+            sys.executable, str(SCRIPT_DIR / "fix_types_llm.py"),
+            str(self.binary_paths[0]), self.decomp_dir,
+            "--build-dir", self.build_dir,
+            "--max-functions", str(self.typefix_spin.value()),
+            "--llm-workers", str(self.llm_workers_spin.value()),
+        ]
+        if self.verify_cb.isChecked():
+            cmd += ["--verify"]
+        if not self.reuse_cb.isChecked():
+            cmd += ["--no-reuse"]
+        cmd += self._ghidra_args()
+        self._start_task("typefix", cmd)
 
     def on_cancel(self):
         if self.worker is not None:
@@ -707,12 +1009,32 @@ class MainWindow(QMainWindow):
             self._refresh_tree(self.decomp_dir or self.work_dir)
             if ok:
                 self.append_log("反编译完成，左侧可查看函数代码")
+        elif kind == "jumptables":
+            self._refresh_tree(self.decomp_dir or self.work_dir)
+            if ok:
+                self.append_log("跳转表重建完成：修复的函数已变成真正的 switch")
         elif kind == "sigfix":
             self._refresh_tree(self.decomp_dir or self.work_dir)
             if ok:
                 self.append_log("签名修复完成，已重新反编译")
         elif kind == "build":
             self._refresh_tree(self.build_dir)
+            if ok:
+                self.act_typefix.setEnabled(True)
+                self.append_log("工程已生成，可继续类型修复或签名修复")
+        elif kind == "typefix":
+            self._refresh_tree(self.build_dir)
+            if ok:
+                self.append_log("类型修复完成")
+        elif kind == "repair_all":
+            self._refresh_tree(self.build_dir)
+            if ok:
+                self.act_typefix.setEnabled(True)
+                self.append_log("一键修复完成")
+        elif kind == "rules":
+            self._refresh_tree(self.build_dir)
+            if ok:
+                self.append_log("规则修复链完成")
         elif kind == "repair":
             highlight = None
             if self.build_dir:
@@ -769,6 +1091,12 @@ def main():
     app = QApplication(sys.argv)
     win = MainWindow()
     win.show()
+    win.raise_()
+    win.activateWindow()
+    screen = app.primaryScreen()
+    if screen is not None:
+        geo = screen.availableGeometry()
+        win.move(geo.center() - win.rect().center())
     sys.exit(app.exec())
 
 

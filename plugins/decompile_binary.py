@@ -48,14 +48,22 @@ SCRIPT_VERSION = "2.0.0"
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
 LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 
-_QUALIFIED_NAME_RE = re.compile(r"\b[A-Za-z_]\w*(?:::[A-Za-z_]\w*)+\b")
+_QUALIFIED_NAME_RE = re.compile(
+    r"\b[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)+\b"
+)
 
 
 def sanitize_qualified_names(text):
     """Ghidra 跳转表标签 ``switchD_x::caseD_y`` / ``switchD_x::switchdataD_y``
     是 C++ 风格限定名，C 编译会报 ``expected ';' before '::'``。
-    统一把 ``::`` 替换成 ``_``（声明与引用一致），使其成为合法 C 标识符。"""
-    return _QUALIFIED_NAME_RE.sub(lambda m: m.group(0).replace("::", "_"), text)
+    统一把 ``::`` 替换成 ``_``（声明与引用一致），使其成为合法 C 标识符。
+
+    Ghidra 打印长表达式时会在 ``::`` 前后换行（如
+    ``&switchD_0019e0df::\\n switchdataD_001b8a20``），因此匹配时允许空白，
+    替换时把空白一并吃掉。"""
+    return _QUALIFIED_NAME_RE.sub(
+        lambda m: re.sub(r"\s*::\s*", "_", m.group(0)), text
+    )
 
 
 BINARY_MAGIC_SIGNATURES = {
@@ -211,13 +219,16 @@ def find_ghidra_install() -> Optional[Path]:
     if env and Path(env).is_dir():
         return Path(env)
 
+    script = Path(__file__).resolve()
     candidates = [
-        Path(__file__).resolve().parent,
+        script.parents[2] if len(script.parents) > 2 else None,
         Path.home() / "ghidra",
         Path("C:/ghidra") if sys.platform == "win32" else None,
         Path("/opt/ghidra"),
         Path("/usr/local/ghidra"),
     ]
+    if sys.platform == "win32" and Path("C:/ghidra").is_dir():
+        candidates.extend(sorted(Path("C:/ghidra").glob("ghidra*")))
     for c in candidates:
         if c and c.is_dir():
             if (c / "support" / "analyzeHeadless.bat").is_file():

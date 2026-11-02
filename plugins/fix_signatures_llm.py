@@ -198,7 +198,7 @@ def prescreen_errors(build_dir):
 
     LOG.info("make -k 编译 build 目录以预筛签名错误...")
     make_cmd = (
-        ["wsl", "make", "-C", to_wsl(build_dir), "-k"]
+        ["wsl", "make", "-C", to_wsl(build_dir), "-k", "-j"]
         if platform.system() == "Windows"
         else ["make", "-C", str(build_dir), "-k"]
     )

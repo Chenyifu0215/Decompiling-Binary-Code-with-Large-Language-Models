@@ -19,18 +19,19 @@ Ghidra 静态反编译修复工程 - 使用说明 (work.txt)
   decompile_binary.py     反编译（PyGhidra；自动导入 libc 类型+签名；同名函数加地址后缀）
   decompile_helper.py     生成可编译工程（类型 shim、slice/数组赋值/struct 修复、
                           全局变量用法推断、符号表反查、DAT 可写推断）
+  fix_jumptables.py       跳转表重建（Ghidra override：未恢复的间接跳转 -> 真 switch）
   fix_signatures_llm.py   LLM 签名修复（证据包 -> LLM 推断签名 -> 回灌 Ghidra）
   fix_types_llm.py        LLM 类型/结构体错误修复（生成补丁修 .c 文件）
   fix_undeclared.py       错误驱动补全未声明符号（函数/数据，读编译 log）
   fix_argcount.py         从调用点推断正确参数数，修正函数声明/定义
   fix_signatures.py       签名修复基础版（按 sigs.json 手工指定）
   orchestrator.py         静态编译修复闭环（fallback 规则库 / LLM 补丁）
+  repair_pipeline.py      一键修复（跳转表 -> 签名 -> 重建 -> 类型 -> 规则 -> 静态 -> 编译）
   llm.py                  LLM proposer 模块（DeepSeek 调用 + fallback 规则库）
   patch.py                补丁引擎（replace/regex，可重放）
-  decompile_gui.py        桌面 GUI（拖拽反编译 + 签名修复 + 生成工程 + 静态修复）
-  test_core.py            单元测试（纯函数，61 用例）
-  test_golden.py          黄金回归（repair_source_file 整体验证）
-  test_e2e.py             端到端（生成工程 -> make 编译通过）
+  decompile_gui.py        桌面 GUI（并行反编译 + 复用分析 + 生成工程 + 静态/签名/类型修复）
+  test_decompile.py       反编译测试集（核心 + 黄金 + 端到端）
+  test_gui.py             GUI 离屏测试 / 启动器
 
 三、环境依赖
 --------------------------------------------------------------------------------
@@ -50,6 +51,9 @@ Ghidra 静态反编译修复工程 - 使用说明 (work.txt)
 --------------------------------------------------------------------------------
   # 1. 反编译（含 libc 类型/签名自动导入；默认复用已分析项目）
   python decompile_binary.py <binary> -o <work> --decompiler-workers 4
+
+  # 1.5 跳转表重建（Ghidra 侧；把 Could not recover jumptable 的函数改成 switch）
+  python fix_jumptables.py <binary> <work>/<stem>_decomp
 
   # 2. 生成可编译工程（含 libc 过滤）
   python decompile_helper.py all <binary> <work>/<stem>_decomp \
@@ -120,6 +124,30 @@ Ghidra 静态反编译修复工程 - 使用说明 (work.txt)
     - 符号表规范化反查         dot.0 -> dot_0（为取地址常量生成定义）
     - 同名函数加 static / 不生成原型
     - longlong/uchar/uint3..uint7/int3..int7 typedef 补全
+
+■ fix_jumptables.py —— 跳转表重建（Ghidra 侧）
+    python fix_jumptables.py <binary> <decomp_dir> [--dry-run] [--report r.json]
+
+  背景：Ghidra 对「查表后间接跳转」可能报
+    /* WARNING: Could not recover jumptable at 0x... Too many branches */
+  并把 jmp 当成函数指针调用，整个 switch 的控制流就丢了。
+
+  做法：回到指令流找
+    LEA reg,[表基址] + MOVSXD/MOV [reg+idx*4] + ADD + JMP reg
+  再找上界
+    CMP reg,imm + JA/JB
+  按 32 位相对（PIE）/ 64 位绝对读表，调用
+  ghidra.program.model.pcode.JumpTable.writeOverride() 写进函数 override
+  命名空间，重新反编译该函数。输出从间接调用变成 switch{case...}。
+
+  保守策略（避免用错表改坏控制流）：
+    - 找不到 LEA 表基址 / CMP 上界 -> 跳过（纯函数指针尾调用都在这类）；
+    - 告警写在别的函数的 .c 里（switch 属于另一个函数）-> 跳过；
+    - override 后同一地址仍告警，或 jumptable 告警变多 -> 自动回退；
+    - 只改伪 C，不改二进制；成功时把 override 存进 Ghidra 项目，后续
+      --reuse-project 复用。
+
+  --dry-run   只报告能恢复哪些表，不写 override / 不改文件
 
 ■ fix_signatures_llm.py —— LLM 签名修复（核心）
     python fix_signatures_llm.py <binary> [options]
@@ -193,12 +221,23 @@ Ghidra 静态反编译修复工程 - 使用说明 (work.txt)
 
 ■ decompile_gui.py —— 桌面 GUI
     双击 启动反编译器.bat（或 python decompile_gui.py）
-    功能：拖入二进制 -> 反编译 -> [签名修复] -> [生成工程] -> [静态修复]
+    功能：拖入二进制 -> 并行反编译（复用已分析项目）-> 生成工程
+          -> [一键修复]（签名 -> 重建 -> 类型 -> 规则 -> 静态 -> 编译）
+          -> [高级修复] 菜单保留静态/签名/类型单步调试（增量编译、LLM 并发）
+    选项：文件并行、函数并行、LLM 并行、类型修复上限、复用分析、
+          签名预筛、类型修复编译验证。
+    测试集：GUI 顶部“测试集”下拉 + “加载测试集”，读取本地
+            ignore/local/gui_test_sets.json（不进 Git），可载入
+            busybox/bash/github_bins/stress 等大型语料。
+    Ghidra：自动查找 GHIDRA_INSTALL_DIR、项目上级目录、C:/ghidra/ghidra*，
+            并自动给反编译/签名/类型修复传 --ghidra-dir。
+    启动：根目录 启动反编译器.bat（兼容旧快捷方式）或 plugins\启动反编译器.bat；
+          打不开时用 启动反编译器_调试.bat 看控制台错误。
 
 六、测试
 --------------------------------------------------------------------------------
-  python -m pytest test_core.py test_golden.py test_e2e.py -q
-  预期：61 passed
+  python -m pytest tests -q
+  预期：120 passed
 
 七、注意事项
 --------------------------------------------------------------------------------

@@ -24,10 +24,13 @@
   llm.py                LLM proposer（DeepSeek + fallback 规则库）
   patch.py              补丁引擎（replace/regex）
   orchestrator.py       静态编译修复闭环
+  repair_pipeline.py    一键修复（签名 -> 重建 -> 类型 -> 规则 -> 静态 -> 编译）
+  fix_jumptables.py     跳转表重建（Ghidra override -> 真 switch）
   decompile_gui.py      桌面 GUI
 
 【测试】
-  test_core.py(59) + test_golden.py + test_e2e.py = 61 用例
+  test_decompile.py（核心 + 黄金 + 端到端）+ test_gui.py
+  + test_jumptables.py = 120 用例
 
 =====================================================================
 二、环境变量
@@ -80,6 +83,28 @@
   对编译真正报错的行，把 `ident OP ident` 的两个操作数都 cast 成 (unsigned long)。
   实测：stripped busybox 39028 → 10893；cat 17 → 9。
 
+■ fix_jumptables.py —— 跳转表重建（Ghidra 侧）
+    python fix_jumptables.py <binary> <decomp_dir> [--dry-run] [--report r.json]
+
+  场景：Ghidra 报
+    /* WARNING: Could not recover jumptable at 0x... Too many branches */
+  时会把 jmp 当成函数指针调用（"(*(code *)(表 + 表[i]))()"），switch 控制流
+  整块丢失；单纯把 "::" 改名只能骗过编译器，语义仍然是错的。
+
+  做法：不依赖伪 C 里的表符号（可能是别的 switch 的），而是从指令流恢复：
+    LEA reg,[表基址] / MOVSXD [reg+idx*4] / ADD / JMP reg
+    CMP reg,imm + JA/JB  -> 表项个数
+  读表（32 位相对 PIE / 32 位绝对 / 64 位绝对），再用
+  JumpTable.writeOverride() 写回 Ghidra，重新反编译该函数。输出变成
+  "switch (idx) { case ...: }"。
+
+  跳过与回退（保守，避免用错表改坏控制流）：
+    - 找不到 LEA 表基址 / CMP 上界：跳过（函数指针尾调用都在这类）；
+    - switch 实际属于另一个函数：跳过，不用别人的 C 覆盖当前文件；
+    - override 后同一地址仍告警 / jumptable 告警变多：自动回退并保留原文件。
+
+  --dry-run   只报告能恢复的表和项数，不写 override、不改 .c
+
 ■ fix_signatures_llm.py —— LLM 签名修复（核心）
     python fix_signatures_llm.py <binary> [options]
 
@@ -118,7 +143,18 @@
 
 ■ decompile_gui.py —— 桌面 GUI
     双击 启动反编译器.bat（或 python decompile_gui.py）
-    功能：拖入二进制 → 反编译 → [签名修复] → [生成工程] → [静态修复]
+    功能：拖入二进制 → 并行反编译（默认复用已分析项目）→ 生成工程
+          → [一键修复]（签名 → 重建 → 类型 → 规则 → 静态 → 编译）
+          → [高级修复] 菜单保留静态/签名/类型单步调试（LLM 并发、增量编译）
+    选项：文件并行、函数并行、LLM 并行、类型修复上限、复用分析、
+          签名预筛、类型修复编译验证。
+    测试集：顶部“测试集”下拉 + “加载测试集”，读取本地
+            ignore/local/gui_test_sets.json（不进 Git），可载入
+            busybox/bash/github_bins/stress 等大型语料。
+    Ghidra：自动查找 GHIDRA_INSTALL_DIR、项目上级目录、C:/ghidra/ghidra*，
+            并自动给反编译/签名/类型修复传 --ghidra-dir。
+    启动：根目录 启动反编译器.bat（兼容旧快捷方式）或 plugins\启动反编译器.bat；
+          打不开时用 启动反编译器_调试.bat 看控制台错误。
 
 =====================================================================
 四、完整流程（推荐顺序，实测 bash 899 错误 / 1335 成功）
@@ -126,6 +162,9 @@
 
   # 1. 反编译（含 libc 类型/签名自动导入）
   python decompile_binary.py <binary> -o <work>
+
+  # 1.5 跳转表重建（Ghidra override；必须在 decompile_helper 之前）
+  python fix_jumptables.py <binary> <work>/<stem>_decomp
 
   # 2. 生成可编译工程
   python decompile_helper.py all <binary> <work>/<stem>_decomp -o <build>
@@ -176,7 +215,7 @@
 =====================================================================
 六、测试
 =====================================================================
-  python -m pytest test_core.py test_golden.py test_e2e.py -q    # 61 passed
+  python -m pytest tests -q    # 120 passed
 
 =====================================================================
 七、注意事项 / 常见坑
@@ -189,5 +228,8 @@
     fix_signatures_llm --verify 会重新生成工程 → 必须在 fix_types 之前；
     每次重新生成后要重跑 fix_conflicts + 规则工具链。
   - fix_conflicts 依赖「先编译一次收集 conflicting」，所以放工具链最前。
+  - Ghidra 的 switchD_x::switchdataD_y 限定名会被两处 sanitize_qualified_names
+    统一改成下划线（支持 :: 前后折行/空白），保证是合法 C 标识符；但若表本身
+    没恢复，改名只是让它能编译，控制流仍要 fix_jumptables 处理。
   - stripped 二进制的函数名都是 FUN_xxx，签名修复才有意义（_skip_name 已不过滤）。
   - Git：只提交本地仓库（static_decompile/），未经明确指示不 push 远端。

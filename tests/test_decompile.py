@@ -1,13 +1,20 @@
-"""test_core.py - 核心脚本纯函数的单元测试（参考 retdec 的 gtest 模式）。
+"""test_decompile.py - 反编译测试集（核心 + 黄金 + 端到端）。
 
-覆盖不依赖 Ghidra JVM 的纯函数：文本改写、签名解析、错误解析、补丁引擎等。
+单文件包含：
+- 核心纯函数单元测试（文本改写、签名解析、错误解析、补丁引擎等）
+- 黄金回归测试（repair_source_file 的 input.c -> output.c）
+- 端到端测试（decompile_helper all -> make 编译）
 """
 
 import os
+import platform
+import shutil
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(os.path.dirname(HERE), "plugins"))
+PLUGIN_DIR = os.path.join(os.path.dirname(HERE), "plugins")
+sys.path.insert(0, PLUGIN_DIR)
 
 import pytest
 
@@ -20,10 +27,13 @@ import fix_signatures_llm as fsllm
 import fix_undeclared as fu
 import decompile_binary as db
 
+BINARY = os.path.join(HERE, "test_complex.o")
+DECOMP_DIR = os.path.join(HERE, "test_out_fixed")
 
-# --------------------------------------------------------------------------- #
-# decompile_helper: 文本改写
-# --------------------------------------------------------------------------- #
+
+# =========================================================================== #
+# 一、核心纯函数单元测试
+# =========================================================================== #
 
 class TestSliceSyntax:
     def test_slice_8(self):
@@ -83,6 +93,15 @@ class TestQualifiedNames:
         assert dh.sanitize_qualified_names(
             "p = &switchD_0010164e::switchdataD_00104020;") == \
             "p = &switchD_0010164e_switchdataD_00104020;"
+
+    def test_sanitize_wrapped_switchdata_ref(self):
+        # Ghidra 对长表达式折行：:: 与后半截标识符不在同一行
+        text = ("p = (long)&switchD_0019e0df::\n"
+                "                     switchdataD_001b8a20 + x;")
+        expected = "p = (long)&switchD_0019e0df_switchdataD_001b8a20 + x;"
+        assert dh.sanitize_qualified_names(text) == expected
+        # decompile_binary 里的同名函数必须保持一致（两处清洗逻辑）
+        assert db.sanitize_qualified_names(text) == expected
 
 
 class TestCodeCasts:
@@ -520,6 +539,160 @@ class TestApplyPatchList:
         assert applied == 1
         text = open(os.path.join(self.d, "t.c")).read()
         assert text.count("2") == 1  # 只替换一处
+
+
+
+# =========================================================================== #
+# 二、黄金回归测试
+# =========================================================================== #
+
+def _repair(tmp_path, text, global_names=()):
+    src = tmp_path / "input.c"
+    dst = tmp_path / "output.c"
+    src.write_text(text, encoding="utf-8")
+    dh.repair_source_file(src, dst, value_used=set(), global_names=set(global_names))
+    return dst.read_text(encoding="utf-8")
+
+
+class TestRepairGolden:
+    def test_slice_and_array_return(self, tmp_path):
+        """典型 Ghidra 伪代码：数组返回 + slice 语法，修复成指针形式。"""
+        src = """// Function: apply_op
+// Address:  00100318
+// Type:     undefined apply_op(void)
+// ============================================================
+
+
+undefined1  [16] apply_op(undefined4 param_1,uint param_2,ulong param_3)
+
+
+
+{
+
+  undefined1 auVar3 [16];
+
+  auVar3._8_8_ = param_3;
+
+  auVar3._0_8_ = uVar1;
+
+  return auVar3;
+
+}
+"""
+        out = _repair(tmp_path, src)
+        assert "undefined1 * apply_op(undefined4 param_1,uint param_2,ulong param_3)" in out
+        assert "*(undefined8 *)((char *)auVar3 + 8) = param_3;" in out
+        assert "*(undefined8 *)((char *)auVar3 + 0) = uVar1;" in out
+
+    def test_struct_cast_rewrite(self, tmp_path):
+        """sigaction 裸名 cast → struct sigaction。"""
+        src = """void f(void)
+{
+  sigaction(1,(sigaction *)x,(sigaction *)y);
+}
+"""
+        out = _repair(tmp_path, src)
+        assert "(struct sigaction *)x" in out
+        assert "(struct sigaction *)y" in out
+
+    def test_global_name_underscore(self, tmp_path):
+        """下划线前缀全局变量名 → 符号表名。"""
+        src = """void f(void)
+{
+  _bb_common_bufsiz1 = 1;
+}
+"""
+        out = _repair(tmp_path, src, global_names=["bb_common_bufsiz1"])
+        assert "bb_common_bufsiz1 = 1;" in out
+
+    def test_stack_ref_decl(self, tmp_path):
+        """stack0x 引用 → 自动声明。"""
+        src = """int f(void)
+{
+  return *(int *)(stack0x10);
+}
+"""
+        out = _repair(tmp_path, src)
+        assert "undefined1 stack0x10[8];" in out
+
+    def test_value_used_return(self, tmp_path):
+        """void 函数返回值被消费 → 返回类型改为 undefined8。"""
+        src = """void get(void)
+{
+  foo();
+  return;
+}
+"""
+        # 让 foo 被判定为「返回值被消费」，这里直接传 value_used 不可行（repair 内部用
+        # find_value_used_voids），所以此用例验证无异常 + 保持 void。
+        out = _repair(tmp_path, src)
+        assert "void get(void)" in out
+
+
+
+# =========================================================================== #
+# 三、端到端测试
+# =========================================================================== #
+
+def _to_wsl(path):
+    p = os.path.abspath(path)
+    if platform.system() != "Windows":
+        return p
+    if len(p) >= 2 and p[1] == ":":
+        return "/mnt/" + p[0].lower() + p[2:].replace("\\", "/")
+    return p.replace("\\", "/")
+
+
+def _make_available():
+    """检测 make 是否可用（Windows 用 wsl）。"""
+    try:
+        if platform.system() == "Windows":
+            r = subprocess.run(["wsl", "make", "--version"], capture_output=True)
+            return r.returncode == 0
+        r = subprocess.run(["make", "--version"], capture_output=True)
+        return r.returncode == 0
+    except FileNotFoundError:
+        return False
+
+
+@pytest.mark.skipif(not _make_available(), reason="make/wsl 不可用")
+class TestEndToEnd:
+    def test_decompile_helper_all_and_make(self, tmp_path):
+        build_dir = str(tmp_path / "build")
+
+        # 1. decompile_helper all 生成工程
+        r = subprocess.run(
+            [sys.executable, os.path.join(PLUGIN_DIR, "decompile_helper.py"), "all",
+             BINARY, DECOMP_DIR, "-o", build_dir],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        assert r.returncode == 0, r.stderr
+        assert os.path.isfile(os.path.join(build_dir, "Makefile"))
+        assert os.path.isfile(os.path.join(build_dir, "ghidra_types.h"))
+
+        # 2. make 编译
+        if platform.system() == "Windows":
+            make_cmd = ["wsl", "make", "-C", _to_wsl(build_dir)]
+        else:
+            make_cmd = ["make", "-C", build_dir]
+        r2 = subprocess.run(make_cmd, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace")
+        assert r2.returncode == 0, "make 失败:\n" + r2.stdout[-2000:]
+        assert os.path.isfile(os.path.join(build_dir, "rebuilt.exe"))
+
+    def test_generated_headers_contain_expected_types(self, tmp_path):
+        """生成的头文件应包含补全的 longlong/uchar typedef。"""
+        build_dir = str(tmp_path / "build")
+        subprocess.run(
+            [sys.executable, os.path.join(PLUGIN_DIR, "decompile_helper.py"), "all",
+             BINARY, DECOMP_DIR, "-o", build_dir],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        text = open(os.path.join(build_dir, "ghidra_types.h"),
+                    encoding="utf-8").read()
+        assert "typedef long long          longlong;" in text
+        assert "typedef unsigned char      uchar;" in text
+
 
 
 if __name__ == "__main__":

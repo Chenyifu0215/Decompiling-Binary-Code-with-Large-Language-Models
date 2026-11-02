@@ -26,6 +26,7 @@ Ghidra 自带的 C 反编译器能够输出伪 C 代码，但产物默认**无�
 |---|---|---|
 | 批处理插件 `plugins/decompile_binary.py` | ✅ v2.0.0 | 基于 PyGhidra headless 的批量反编译脚本 |
 | 优化插件 `plugins/decompile_helper.py` | ✅ v1.0.0 | 将反编译伪代码补齐为可编译、可链接的工程 |
+| 跳转表重建 `plugins/fix_jumptables.py` | ✅ | 未恢复的间接跳转 → 真 `switch`（Ghidra override） |
 | 静态修复工具链 `plugins/fix_*.py` | ✅ | 冲突/未声明/参数数/位运算/LLM 签名与类型修复 |
 | 静态修复闭环 `plugins/orchestrator.py` | ✅ | 编译 — 报错 — 补丁 — 重编译迭代 |
 | 8 维测试数据集（本地） | ✅ | 覆盖控制流、数据类型、函数调用、宏/内联汇编等 |
@@ -42,9 +43,11 @@ Ghidra 自带的 C 反编译器能够输出伪 C 代码，但产物默认**无�
 │   ├── decompile_binary_usage.txt
 │   ├── decompile_helper.py       # 生成可编译工程
 │   ├── decompile_helper_usage.txt
+│   ├── fix_jumptables.py         # 跳转表重建（Ghidra override）
 │   ├── decompile_gui.py          # PySide6 桌面界面
 │   ├── 启动反编译器.bat           # Windows GUI 启动脚本
 │   ├── orchestrator.py           # 静态修复总调度器
+│   ├── repair_pipeline.py        # 一键修复（跳转表→签名→重建→类型→规则→静态→编译）
 │   ├── patch.py                  # 补丁引擎
 │   ├── llm.py                    # LLM/fallback 提议器
 │   ├── fix_signatures.py         # 手工签名回灌（sigs.json 示例）
@@ -58,9 +61,9 @@ Ghidra 自带的 C 反编译器能够输出伪 C 代码，但产物默认**无�
 │   ├── work.txt                  # 历史工作流程与技术边界
 │   └── 新增功能使用说明.txt
 ├── tests/                        # 项目验证
-│   ├── test_core.py              # 核心纯函数单元测试
-│   ├── test_golden.py            # 黄金回归测试
-│   ├── test_e2e.py               # 端到端生成工程 + make 编译
+│   ├── test_decompile.py         # 反编译测试集（核心 + 黄金 + 端到端）
+│   ├── test_gui.py               # GUI 测试与启动器
+│   ├── test_jumptables.py        # 跳转表恢复纯函数测试
 │   ├── test_complex.o            # 端到端固定样本（.gitignore 显式保留）
 │   ├── test_out_fixed/           # 固定反编译 .c 样本
 │   ├── samples/stress/           # 可复现的小型 C 压力样本
@@ -89,6 +92,10 @@ Ghidra 自带的 C 反编译器能够输出伪 C 代码，但产物默认**无�
 # 1. 批量反编译
 python plugins/decompile_binary.py sample.exe -o ignore/generated/decomp_out
 
+# 1.5 跳转表重建（Ghidra 侧，把未恢复的间接跳转改成 switch）
+python plugins/fix_jumptables.py sample.exe \
+    ignore/generated/decomp_out/sample_decomp
+
 # 2. 生成可编译工程
 python plugins/decompile_helper.py all \
     sample.exe ignore/generated/decomp_out/sample_decomp \
@@ -109,8 +116,13 @@ make -C ignore/generated/decomp_build/sample_build
 python -m pytest -q tests
 ```
 
-`test_core.py` 与 `test_golden.py` 不启动 Ghidra JVM；`test_e2e.py` 需要
-Make/GCC（Windows 下通过 WSL）。
+`test_decompile.py` 包含核心、黄金与端到端测试；端到端部分需要 Make/GCC
+（Windows 下通过 WSL）。`test_gui.py` 需要 PySide6，默认离屏运行；
+`test_jumptables.py` 覆盖跳转表恢复的纯函数（不启动 Ghidra）。
+
+本机大型测试集清单位于 `ignore/local/gui_test_sets.json`（本地生成、不进
+Git），GUI 顶部的“测试集”下拉框可直接加载其中的 busybox、github_bins、
+stress 等语料。
 
 ### 构建测试语料（方案 2：自己编译 + strip）
 
