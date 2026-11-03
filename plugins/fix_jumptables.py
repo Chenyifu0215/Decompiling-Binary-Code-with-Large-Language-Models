@@ -53,6 +53,29 @@ _CMP_IMM_RE = re.compile(r"^CMP\s+\S+,\s*(0x[0-9a-fA-F]+|\d+)$", re.IGNORECASE)
 
 _ADDR_MASK64 = (1 << 64) - 1
 
+_PTR_TYPE_RE = (
+    r"(?:undefined[1-8]?|byte|word|dword|qword|u?int|u?long(?:long)?|"
+    r"longlong|ulonglong|char|short|float|double|code|bool|size_t|ssize_t|FILE)"
+)
+_PTR_DECL_RE = re.compile(
+    r"\b(?:(?:unsigned|signed)\s+)?" + _PTR_TYPE_RE +
+    r"\s*\*+\s*([A-Za-z_]\w*)\b"
+)
+_SWITCH_VAR_RE = re.compile(r"\bswitch\s*\(\s*([A-Za-z_]\w*)\s*\)")
+
+
+def fix_pointer_switch(text):
+    """``switch(ptr)`` -> ``switch((unsigned long)ptr)`` for pointer locals."""
+    ptrs = set(_PTR_DECL_RE.findall(text))
+
+    def repl(m):
+        name = m.group(1)
+        if name in ptrs:
+            return "switch ((unsigned long)%s)" % name
+        return m.group(0)
+
+    return _SWITCH_VAR_RE.sub(repl, text)
+
 
 # --------------------------------------------------------------------------- #
 # 纯文本 / 纯数据函数（不依赖 Ghidra，便于单元测试）
@@ -382,7 +405,7 @@ def main():
         str(binary),
         project_dir=args.project_dir or str(binary.parent),
         project_name=args.project_name or ("%s_ghidra_decomp" % binary.name),
-        analyze=False,
+        analyze=True,
         reuse=not args.no_reuse,
     )
 
@@ -476,6 +499,7 @@ def main():
             new_c = decompile_text(decompiler, func, args.timeout)
             new_bad = 0
             if new_c is not None:
+                new_c = fix_pointer_switch(new_c)
                 new_bad = (new_c.count("Could not find normalized switch variable")
                            + new_c.count("truncation of jumptable"))
             ok = (
@@ -506,8 +530,19 @@ def main():
         decompiler.dispose()
 
     if changed and not args.dry_run:
-        program.save("fix_jumptables: %d function(s)" % changed, TaskMonitor.DUMMY)
-        LOG.info("已保存 Ghidra 项目（override 可在后续 --reuse-project 中复用）")
+        try:
+            project.save(program)
+            LOG.info("已保存 Ghidra 项目（override 可在后续 --reuse-project 中复用）")
+        except Exception as e:
+            try:
+                program.save("fix_jumptables: %d function(s)" % changed,
+                             TaskMonitor.DUMMY)
+                LOG.info("已保存 Ghidra 项目（override 可在后续 --reuse-project 中复用）")
+            except Exception as e2:
+                LOG.warning(
+                    "保存 Ghidra 项目失败（.c 已更新，override 仅本次会话有效）: %s",
+                    e2,
+                )
 
     write_report(args.report, binary, decomp_dir, candidates, changed, records)
 

@@ -70,6 +70,22 @@ def test_parse_bound():
     assert fj.parse_bound("MOV EAX,0x14", "JA") is None
 
 
+def test_fix_pointer_switch_casts_pointer():
+    text = "undefined1 *puVar4;\nswitch(puVar4) { case 0: break; }"
+    out = fj.fix_pointer_switch(text)
+    assert "switch ((unsigned long)puVar4)" in out
+
+
+def test_fix_pointer_switch_keeps_integer():
+    text = "int iVar;\nswitch(iVar) { case 0: break; }"
+    assert fj.fix_pointer_switch(text) == text
+
+
+def test_fix_pointer_switch_keeps_cast_expression():
+    text = "undefined1 *puVar4;\nswitch((int)puVar4) { case 0: break; }"
+    assert fj.fix_pointer_switch(text) == text
+
+
 def test_replace_body_keeps_header():
     old = (
         "// Function: f\n"
