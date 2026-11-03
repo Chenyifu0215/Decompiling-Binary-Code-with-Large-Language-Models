@@ -47,7 +47,7 @@ Ghidra 自带的 C 反编译器能够输出伪 C 代码，但产物默认**无�
 │   ├── decompile_gui.py          # PySide6 桌面界面
 │   ├── 启动反编译器.bat           # Windows GUI 启动脚本
 │   ├── orchestrator.py           # 静态修复总调度器
-│   ├── repair_pipeline.py        # 一键修复（跳转表→签名→重建→类型→规则→静态→编译）
+│   ├── repair_pipeline.py        # 一键修复（跳转表→冲突→签名→类型→规则→静态→编译）
 │   ├── patch.py                  # 补丁引擎
 │   ├── llm.py                    # LLM/fallback 提议器
 │   ├── fix_signatures.py         # 手工签名回灌（sigs.json 示例）

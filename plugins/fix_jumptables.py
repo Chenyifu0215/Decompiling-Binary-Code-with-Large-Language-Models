@@ -310,6 +310,17 @@ def replace_body(old_text, new_c):
 # --------------------------------------------------------------------------- #
 # 主流程
 # --------------------------------------------------------------------------- #
+def write_report(path, binary, decomp_dir, candidates, fixed, records):
+    if not path:
+        return
+    Path(path).write_text(
+        json.dumps({"binary": str(binary), "decomp_dir": str(decomp_dir),
+                    "candidates": candidates, "fixed": fixed,
+                    "records": records}, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Rebuild unrecovered jump tables from the Ghidra side.",
@@ -349,6 +360,20 @@ def main():
     if not decomp_dir.is_dir():
         LOG.error("decomp dir not found: %s", decomp_dir)
         return 2
+
+    # 先扫一遍伪 C：没有告警就不启动 JVM（省 20s+，也避免为干净输入建项目）
+    candidate_paths = []
+    for p in sorted(decomp_dir.glob("*.c")):
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if _WARN_RE.search(text):
+            candidate_paths.append(p)
+    if not candidate_paths:
+        LOG.info("未发现 Could not recover jumptable，跳过")
+        write_report(args.report, binary, decomp_dir, 0, 0, [])
+        return 0
 
     import decompile_binary as db
 
@@ -475,7 +500,7 @@ def main():
                      path.name, name, sw, table, mode, count)
 
     try:
-        for path in sorted(decomp_dir.glob("*.c")):
+        for path in candidate_paths:
             handle(path)
     finally:
         decompiler.dispose()
@@ -484,12 +509,7 @@ def main():
         program.save("fix_jumptables: %d function(s)" % changed, TaskMonitor.DUMMY)
         LOG.info("已保存 Ghidra 项目（override 可在后续 --reuse-project 中复用）")
 
-    if args.report:
-        Path(args.report).write_text(
-            json.dumps({"binary": str(binary), "decomp_dir": str(decomp_dir),
-                        "candidates": candidates, "fixed": changed,
-                        "records": records}, indent=2, ensure_ascii=False),
-            encoding="utf-8")
+    write_report(args.report, binary, decomp_dir, candidates, changed, records)
 
     skipped = sum(1 for r in records if r.get("status", "").startswith("skip"))
     rolled = sum(1 for r in records if r.get("status", "").startswith("rollback"))

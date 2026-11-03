@@ -325,6 +325,10 @@ class MainWindow(QMainWindow):
         self.btn_decompile = QPushButton("反编译")
         self.btn_build = QPushButton("生成可编译工程")
         self.btn_repair_all = QPushButton("一键修复")
+        self.btn_repair_all.setToolTip(
+            "跳转表 -> 生成工程 -> 冲突 -> 手工签名(可选) -> LLM 签名 -> 重建 "
+            "-> 冲突/未声明/参数数/位运算 -> LLM 类型 -> 静态修复 -> 编译"
+        )
         self.btn_advanced = QToolButton()
         self.btn_advanced.setText("高级修复")
         self.btn_advanced.setPopupMode(QToolButton.InstantPopup)
@@ -879,7 +883,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "提示", "请先反编译")
             return
         if not self.ghidra_dir:
-            self.append_log("未找到 Ghidra：一键修复将跳过签名修复和类型修复")
+            self.append_log(
+                "未找到 Ghidra：一键修复将跳过跳转表重建、签名修复和类型修复"
+            )
 
         cmd = [
             sys.executable, str(SCRIPT_DIR / "repair_pipeline.py"),

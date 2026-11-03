@@ -24,7 +24,8 @@
   llm.py                LLM proposer（DeepSeek + fallback 规则库）
   patch.py              补丁引擎（replace/regex）
   orchestrator.py       静态编译修复闭环
-  repair_pipeline.py    一键修复（签名 -> 重建 -> 类型 -> 规则 -> 静态 -> 编译）
+  repair_pipeline.py    一键修复（跳转表 -> 工程 -> 冲突 -> 手工签名 -> LLM签名
+                        -> 重建 -> 规则链 -> LLM类型 -> 静态 -> 编译）
   fix_jumptables.py     跳转表重建（Ghidra override -> 真 switch）
   decompile_gui.py      桌面 GUI
 
@@ -144,8 +145,9 @@
 ■ decompile_gui.py —— 桌面 GUI
     双击 启动反编译器.bat（或 python decompile_gui.py）
     功能：拖入二进制 → 并行反编译（默认复用已分析项目）→ 生成工程
-          → [一键修复]（签名 → 重建 → 类型 → 规则 → 静态 → 编译）
-          → [高级修复] 菜单保留静态/签名/类型单步调试（LLM 并发、增量编译）
+          → [一键修复]（跳转表 → 工程 → 冲突 → 手工签名(可选) → LLM签名 →
+            重建 → 规则链 → LLM类型 → 静态 → 编译）
+          → [高级修复] 菜单保留跳转表/静态/签名/类型单步调试（LLM 并发、增量编译）
     选项：文件并行、函数并行、LLM 并行、类型修复上限、复用分析、
           签名预筛、类型修复编译验证。
     测试集：顶部“测试集”下拉 + “加载测试集”，读取本地
@@ -228,6 +230,9 @@
     fix_signatures_llm --verify 会重新生成工程 → 必须在 fix_types 之前；
     每次重新生成后要重跑 fix_conflicts + 规则工具链。
   - fix_conflicts 依赖「先编译一次收集 conflicting」，所以放工具链最前。
+  - 一键修复（repair_pipeline.py）已包含全部方式：跳转表 -> 工程 -> 冲突 ->
+    手工签名(可选 --sigs) -> LLM签名 -> 重建 -> 规则链 -> LLM类型 -> 静态 ->
+    编译；Ghidra 路径自动探测，无需手工传 --ghidra-dir。
   - Ghidra 的 switchD_x::switchdataD_y 限定名会被两处 sanitize_qualified_names
     统一改成下划线（支持 :: 前后折行/空白），保证是合法 C 标识符；但若表本身
     没恢复，改名只是让它能编译，控制流仍要 fix_jumptables 处理。

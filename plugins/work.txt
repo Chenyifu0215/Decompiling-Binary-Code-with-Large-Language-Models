@@ -26,7 +26,8 @@ Ghidra 静态反编译修复工程 - 使用说明 (work.txt)
   fix_argcount.py         从调用点推断正确参数数，修正函数声明/定义
   fix_signatures.py       签名修复基础版（按 sigs.json 手工指定）
   orchestrator.py         静态编译修复闭环（fallback 规则库 / LLM 补丁）
-  repair_pipeline.py      一键修复（跳转表 -> 签名 -> 重建 -> 类型 -> 规则 -> 静态 -> 编译）
+  repair_pipeline.py      一键修复（跳转表 -> 工程 -> 冲突 -> 手工签名 -> LLM签名
+                          -> 重建 -> 规则链 -> LLM类型 -> 静态 -> 编译）
   llm.py                  LLM proposer 模块（DeepSeek 调用 + fallback 规则库）
   patch.py                补丁引擎（replace/regex，可重放）
   decompile_gui.py        桌面 GUI（并行反编译 + 复用分析 + 生成工程 + 静态/签名/类型修复）
