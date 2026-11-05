@@ -30,7 +30,7 @@ Ghidra 自带的 C 反编译器能够输出伪 C 代码，但产物默认**无�
 | 静态修复工具链 `plugins/fix_*.py` | ✅ | 冲突/未声明/参数数/位运算/LLM 签名与类型修复 |
 | 静态修复闭环 `plugins/orchestrator.py` | ✅ | 编译 — 报错 — 补丁 — 重编译迭代 |
 | 8 维测试数据集（本地） | ✅ | 覆盖控制流、数据类型、函数调用、宏/内联汇编等 |
-| 桌面界面 `plugins/decompile_gui.py` | ✅ | PySide6 拖拽式 GUI |
+| 桌面界面 `plugins/decompile_gui.py` | ✅ | PySide6 拖拽式 GUI；高级设置映射 CLI 全部参数，无项目专用隐藏配置 |
 
 > 注：测试数据集与反编译产物体积较大且含生成文件，不随仓库分发，本地生成物统一放在 `ignore/generated/`。
 
@@ -47,7 +47,7 @@ Ghidra 自带的 C 反编译器能够输出伪 C 代码，但产物默认**无�
 │   ├── decompile_gui.py          # PySide6 桌面界面
 │   ├── 启动反编译器.bat           # Windows GUI 启动脚本
 │   ├── orchestrator.py           # 静态修复总调度器
-│   ├── repair_pipeline.py        # 一键修复（跳转表→冲突→签名→类型→规则→静态→编译）
+│   ├── repair_pipeline.py        # 一键修复（跳转表→冲突→签名→原型→类型→规则→静态→编译）
 │   ├── patch.py                  # 补丁引擎
 │   ├── llm.py                    # LLM/fallback 提议器
 │   ├── fix_signatures.py         # 手工签名回灌（sigs.json 示例）
@@ -55,6 +55,7 @@ Ghidra 自带的 C 反编译器能够输出伪 C 代码，但产物默认**无�
 │   ├── fix_types_llm.py          # LLM 函数体类型修复
 │   ├── fix_undeclared.py         # 未声明/链接期未定义符号
 │   ├── fix_argcount.py           # 调用点投票修参数个数
+│   ├── fix_prototypes.py         # 清洗非法函数原型声明
 │   ├── fix_binary_ops.py         # 指针参与运算 cast
 │   ├── fix_conflicts.py          # 系统头同名函数冲突
 │   ├── sigs.json

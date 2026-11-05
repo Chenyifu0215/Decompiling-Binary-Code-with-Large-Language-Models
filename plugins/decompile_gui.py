@@ -15,6 +15,7 @@
 import json
 import logging
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -31,7 +32,7 @@ from PySide6.QtWidgets import (
     QTreeView, QPlainTextEdit, QLabel, QPushButton, QComboBox, QFileDialog,
     QMessageBox, QFileSystemModel, QDockWidget, QColorDialog, QDialog,
     QListWidget, QListWidgetItem, QAbstractItemView, QToolButton, QSpinBox,
-    QCheckBox, QMenu,
+    QCheckBox, QMenu, QTabWidget, QFormLayout, QLineEdit, QDialogButtonBox,
 )
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -56,6 +57,306 @@ C_TYPES = {
     "uint", "ulong", "ulonglong", "qword", "dword", "ushort", "sbyte",
     "size_t", "ssize_t", "code", "bool", "FILE",
 }
+
+SETTINGS_PATH = SCRIPT_DIR.parent / "ignore" / "local" / "gui_settings.json"
+
+DEFAULT_SETTINGS = {
+    "ghidra_dir": "",
+    "project_dir": "",
+    "project_name": "",
+    "ghidra_sig_projects": "",
+    "llm_model": "",
+    "llm_slow_model": "",
+    "llm_base_url": "",
+    "llm_api_key": "",
+    "decomp_output_dir": "",
+    "decomp_timeout": 0,
+    "decomp_max_memory": "",
+    "decomp_lang": "",
+    "decomp_compiler": "",
+    "decomp_functions": "",
+    "decomp_output_file": "",
+    "decomp_resume": "",
+    "decomp_config": "",
+    "decomp_log_file": "",
+    "decomp_extra": "",
+    "decomp_no_analyze": False,
+    "decomp_overwrite": False,
+    "decomp_recursive": False,
+    "decomp_follow_symlinks": False,
+    "decomp_skip_non_binary": False,
+    "decomp_meta": False,
+    "decomp_list_functions": False,
+    "decomp_dry_run": False,
+    "decomp_single_file": False,
+    "decomp_mirror": False,
+    "sig_functions": "",
+    "sig_extra": "",
+    "sig_no_sort": False,
+    "sig_no_analyze": False,
+    "sig_verify": True,
+    "type_no_analyze": False,
+    "type_extra": "",
+    "static_rules_file": "",
+    "static_patches": "",
+    "static_make_cmd": "",
+    "static_max_iter": 10,
+    "static_extra": "",
+    "argcount_min_votes": 2,
+    "argcount_min_ratio": 0.9,
+    "prototype_fix": True,
+    "rule_dry_run": False,
+    "undeclared_log": "",
+    "jt_max_functions": 0,
+    "jt_max_cases": 0,
+    "jt_min_cases": 0,
+    "jt_timeout": 0,
+    "jt_report": "",
+    "jt_dry_run": False,
+    "jt_extra": "",
+    "pipe_sigs": "",
+    "pipe_sig_dump": "",
+    "pipe_skip_signatures": False,
+    "pipe_skip_types": False,
+    "pipe_skip_rules": False,
+    "pipe_skip_static": False,
+    "pipe_skip_jumptables": False,
+    "pipe_no_prescreen": False,
+    "pipe_no_verify_types": False,
+    "pipe_extra": "",
+}
+
+
+def load_gui_settings():
+    data = dict(DEFAULT_SETTINGS)
+    try:
+        raw = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return data
+    if isinstance(raw, dict):
+        for key in data:
+            if key in raw:
+                data[key] = raw[key]
+    return data
+
+
+def save_gui_settings(settings):
+    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    SETTINGS_PATH.write_text(
+        json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+class AdvancedDialog(QDialog):
+    """把所有 CLI 选项集中到 GUI，避免一键修复只能跑默认配方。"""
+
+    def __init__(self, settings, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("高级设置")
+        self.resize(820, 680)
+        self.settings = dict(DEFAULT_SETTINGS)
+        self.settings.update(settings or {})
+        self._widgets = {}
+
+        tabs = QTabWidget()
+        tabs.addTab(self._tab_common(), "通用")
+        tabs.addTab(self._tab_decompile(), "反编译")
+        tabs.addTab(self._tab_signature(), "签名修复")
+        tabs.addTab(self._tab_type(), "类型修复")
+        tabs.addTab(self._tab_static(), "静态修复")
+        tabs.addTab(self._tab_rules(), "规则 / 一键修复")
+        tabs.addTab(self._tab_jumptables(), "跳转表")
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel
+        )
+        buttons.button(QDialogButtonBox.Ok).setText("保存")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(tabs)
+        layout.addWidget(buttons)
+
+    def _page(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        return page, form
+
+    def _line(self, form, key, label, placeholder="", password=False):
+        w = QLineEdit(str(self.settings.get(key, "")))
+        w.setPlaceholderText(placeholder)
+        if password:
+            w.setEchoMode(QLineEdit.Password)
+        form.addRow(label, w)
+        self._widgets[key] = ("line", w)
+        return w
+
+    def _spin(self, form, key, label, minimum=0, maximum=1000000):
+        w = QSpinBox()
+        w.setRange(minimum, maximum)
+        w.setValue(int(self.settings.get(key, minimum) or 0))
+        form.addRow(label, w)
+        self._widgets[key] = ("spin", w)
+        return w
+
+    def _dspin(self, form, key, label, minimum=0.0, maximum=1.0):
+        from PySide6.QtWidgets import QDoubleSpinBox
+        w = QDoubleSpinBox()
+        w.setRange(minimum, maximum)
+        w.setDecimals(2)
+        w.setSingleStep(0.05)
+        w.setValue(float(self.settings.get(key, minimum) or 0.0))
+        form.addRow(label, w)
+        self._widgets[key] = ("dspin", w)
+        return w
+
+    def _check(self, form, key, label):
+        w = QCheckBox(label)
+        w.setChecked(bool(self.settings.get(key, False)))
+        form.addRow(w)
+        self._widgets[key] = ("check", w)
+        return w
+
+    def _text(self, form, key, label, placeholder=""):
+        w = QPlainTextEdit(str(self.settings.get(key, "")))
+        w.setPlaceholderText(placeholder)
+        w.setMaximumHeight(72)
+        form.addRow(label, w)
+        self._widgets[key] = ("text", w)
+        return w
+
+    def _tab_common(self):
+        page, form = self._page()
+        self._line(form, "ghidra_dir", "Ghidra 目录",
+                   "留空自动探测；或设置 GHIDRA_INSTALL_DIR")
+        self._line(form, "project_dir", "Ghidra 项目目录",
+                   "留空使用脚本默认目录")
+        self._line(form, "project_name", "Ghidra 项目名",
+                   "留空由二进制名派生")
+        self._line(form, "ghidra_sig_projects", "GHIDRA_SIG_PROJECTS",
+                   "填写 decompile_binary.py 中已注册的项目名；传给所有修复子进程")
+        self._line(form, "llm_model", "LLM 模型", "例如 deepseek-chat")
+        self._line(form, "llm_slow_model", "LLM 慢模型",
+                   "例如 deepseek-v4-pro；失败函数重试时使用")
+        self._line(form, "llm_base_url", "LLM Base URL",
+                   "留空使用脚本默认/环境变量")
+        self._line(form, "llm_api_key", "LLM API Key",
+                   "写入 LLM_API_KEY 环境变量，不打印到日志", password=True)
+        return page
+
+    def _tab_decompile(self):
+        page, form = self._page()
+        self._line(form, "decomp_output_dir", "输出根目录（-o）",
+                   "留空使用二进制旁的 <stem>_work；填写后直接作为 -o")
+        self._spin(form, "decomp_timeout", "单文件超时（秒，0=不限）")
+        self._line(form, "decomp_max_memory", "JVM 最大内存", "例如 4G")
+        self._line(form, "decomp_lang", "Ghidra Language ID",
+                   "例如 x86:LE:64:default")
+        self._line(form, "decomp_compiler", "Ghidra CompilerSpec", "例如 gcc")
+        self._line(form, "decomp_functions", "只反编译函数",
+                   "空格分隔的地址/函数名")
+        self._line(form, "decomp_output_file", "单文件输出路径",
+                   "配合 --single-file 使用")
+        self._line(form, "decomp_resume", "断点状态文件")
+        self._line(form, "decomp_config", "配置文件（JSON/YAML）")
+        self._line(form, "decomp_log_file", "日志文件")
+        self._check(form, "decomp_no_analyze", "跳过 Ghidra 自动分析")
+        self._check(form, "decomp_overwrite", "覆盖已有输出")
+        self._check(form, "decomp_recursive", "递归扫描目录")
+        self._check(form, "decomp_follow_symlinks", "跟随符号链接")
+        self._check(form, "decomp_skip_non_binary", "跳过非二进制扩展名")
+        self._check(form, "decomp_meta", "导出 metadata JSON")
+        self._check(form, "decomp_list_functions", "只列出函数")
+        self._check(form, "decomp_dry_run", "dry-run（只列文件）")
+        self._check(form, "decomp_single_file", "所有函数写入单文件")
+        self._check(form, "decomp_mirror", "镜像输入目录结构")
+        self._text(form, "decomp_extra", "额外参数",
+                   "直接追加到 decompile_binary.py，例如 --parallel -1 -v")
+        return page
+
+    def _tab_signature(self):
+        page, form = self._page()
+        self._line(form, "sig_functions", "只修复这些函数",
+                   "空格分隔；留空按排序/上限处理")
+        self._check(form, "sig_no_sort", "不按调用频率排序")
+        self._check(form, "sig_no_analyze", "跳过 Ghidra 自动分析")
+        self._check(form, "sig_verify", "修复后编译验证")
+        self._text(form, "sig_extra", "额外参数",
+                   "例如 --model deepseek-chat --slow-model ...")
+        return page
+
+    def _tab_type(self):
+        page, form = self._page()
+        self._check(form, "type_no_analyze", "跳过 Ghidra 自动分析")
+        self._text(form, "type_extra", "额外参数",
+                   "例如 --model deepseek-chat")
+        return page
+
+    def _tab_static(self):
+        page, form = self._page()
+        self._line(form, "static_rules_file", "自定义规则 JSON")
+        self._line(form, "static_patches", "补丁状态文件",
+                   "默认 <build>/patches.json")
+        self._line(form, "static_make_cmd", "自定义 make 命令",
+                   "例如 make -C build -k -j4")
+        self._spin(form, "static_max_iter", "最大迭代次数", 1, 100000)
+        self._text(form, "static_extra", "额外参数",
+                   "例如 --model deepseek-v4-pro --patches ...")
+        return page
+
+    def _tab_rules(self):
+        page, form = self._page()
+        form.addRow(QLabel("<b>规则链</b>"))
+        self._spin(form, "argcount_min_votes", "参数修复最少票数", 1, 1000)
+        self._dspin(form, "argcount_min_ratio", "参数修复支持率阈值")
+        self._check(form, "prototype_fix", "修复非法原型（如 int struct X）")
+        self._line(form, "undeclared_log", "未声明符号日志",
+                   "留空自动查找 build 日志")
+        self._check(form, "rule_dry_run", "规则链 dry-run（只报告不修改）")
+
+        form.addRow(QLabel("<b>一键修复</b>"))
+        self._line(form, "pipe_sigs", "手工签名 JSON", "sigs.json")
+        self._line(form, "pipe_sig_dump", "手工签名后 dump 函数",
+                   "空格分隔；留空不 dump")
+        self._check(form, "pipe_skip_signatures", "跳过 LLM 签名")
+        self._check(form, "pipe_skip_types", "跳过 LLM 类型")
+        self._check(form, "pipe_skip_rules", "跳过规则链")
+        self._check(form, "pipe_skip_static", "跳过静态修复")
+        self._check(form, "pipe_skip_jumptables", "跳过跳转表重建")
+        self._check(form, "pipe_no_prescreen", "强制关闭签名预筛")
+        self._check(form, "pipe_no_verify_types", "强制关闭类型编译验证")
+        self._text(form, "pipe_extra", "额外参数",
+                   "例如 --sigs ... --no-prototype-fix")
+        return page
+
+    def _tab_jumptables(self):
+        page, form = self._page()
+        self._spin(form, "jt_max_functions", "最多处理函数（0=全部）")
+        self._spin(form, "jt_max_cases", "最大 case 数（0=默认）")
+        self._spin(form, "jt_min_cases", "最小 case 数（0=默认）")
+        self._spin(form, "jt_timeout", "单函数超时（秒，0=默认）")
+        self._line(form, "jt_report", "报告 JSON 路径", "留空自动临时文件")
+        self._check(form, "jt_dry_run", "dry-run（不写回）")
+        self._text(form, "jt_extra", "额外参数",
+                   "例如 --min-cases 2 --timeout 180 -v")
+        return page
+
+    def values(self):
+        out = dict(self.settings)
+        for key, (kind, w) in self._widgets.items():
+            if kind in ("line", "text"):
+                out[key] = (
+                    w.text().strip() if kind == "line"
+                    else w.toPlainText().strip()
+                )
+            elif kind == "spin":
+                out[key] = w.value()
+            elif kind == "dspin":
+                out[key] = w.value()
+            elif kind == "check":
+                out[key] = w.isChecked()
+        return out
 
 
 class CHighlighter(QSyntaxHighlighter):
@@ -109,10 +410,11 @@ class TaskThread(QThread):
     log = Signal(str)
     done = Signal(str, bool, str)
 
-    def __init__(self, kind, cmd, parent=None):
+    def __init__(self, kind, cmd, parent=None, env=None):
         super().__init__(parent)
         self.kind = kind
         self.cmd = cmd
+        self.env = env
         self._proc = None
         self._buf = []
 
@@ -143,6 +445,7 @@ class TaskThread(QThread):
                 errors="replace",
                 bufsize=1,
                 cwd=str(SCRIPT_DIR),
+                env=self.env,
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
             )
         except Exception as e:
@@ -269,7 +572,10 @@ class MainWindow(QMainWindow):
         self.worker = None
         self._dark = True
         self._bg_color = QColor("#1e1e1e")
-        self.ghidra_dir = find_ghidra_install()
+        self.settings = load_gui_settings()
+        self.ghidra_dir = (
+            self.settings.get("ghidra_dir") or find_ghidra_install()
+        )
 
         self._create_central()
         self._create_docks()
@@ -337,7 +643,14 @@ class MainWindow(QMainWindow):
         self.act_repair = self.advanced_menu.addAction("静态修复")
         self.act_sigfix = self.advanced_menu.addAction("签名修复")
         self.act_typefix = self.advanced_menu.addAction("类型修复")
+        self.act_manual_sig = self.advanced_menu.addAction("手工签名回灌")
         self.act_rules = self.advanced_menu.addAction("规则修复链")
+        self.advanced_menu.addSeparator()
+        helper_menu = self.advanced_menu.addMenu("生成辅助文件")
+        self.act_helper_types = helper_menu.addAction("ghidra_types.h")
+        self.act_helper_proto = helper_menu.addAction("function_prototypes.h")
+        self.act_helper_data = helper_menu.addAction("data_defs.c")
+        self.act_helper_globals = helper_menu.addAction("globals.h")
         self.btn_advanced.setMenu(self.advanced_menu)
         self.btn_cancel = QPushButton("取消")
         self.btn_open_dir = QPushButton("打开输出目录")
@@ -389,7 +702,12 @@ class MainWindow(QMainWindow):
         self.act_repair.setEnabled(False)
         self.act_sigfix.setEnabled(False)
         self.act_typefix.setEnabled(False)
+        self.act_manual_sig.setEnabled(False)
         self.act_rules.setEnabled(False)
+        self.act_helper_types.setEnabled(False)
+        self.act_helper_proto.setEnabled(False)
+        self.act_helper_data.setEnabled(False)
+        self.act_helper_globals.setEnabled(False)
         self.btn_cancel.setEnabled(False)
 
         for b in (self.btn_open, self.btn_dir, self.btn_map, self.btn_decompile,
@@ -425,9 +743,15 @@ class MainWindow(QMainWindow):
         self.btn_load_testset.setToolTip(
             "从 ignore/local/gui_test_sets.json 加载本地大型测试语料"
         )
+        self.btn_settings = QPushButton("高级设置")
+        self.btn_settings.setToolTip(
+            "映射 CLI 全部能力：项目签名表、sigs.json、阈值、模型、"
+            "额外参数、跳转表/静态修复参数"
+        )
         testset_row.addWidget(QLabel("测试集:"))
         testset_row.addWidget(self.testset_box, 1)
         testset_row.addWidget(self.btn_load_testset)
+        testset_row.addWidget(self.btn_settings)
         testset_row.addStretch(1)
         iv.addLayout(testset_row)
 
@@ -442,8 +766,18 @@ class MainWindow(QMainWindow):
         self.act_repair.triggered.connect(self.on_repair)
         self.act_sigfix.triggered.connect(self.on_sigfix)
         self.act_typefix.triggered.connect(self.on_typefix)
+        self.act_manual_sig.triggered.connect(self.on_manual_sig)
         self.act_rules.triggered.connect(self.on_rules)
+        self.act_helper_types.triggered.connect(
+            lambda: self.on_helper("types"))
+        self.act_helper_proto.triggered.connect(
+            lambda: self.on_helper("prototypes"))
+        self.act_helper_data.triggered.connect(
+            lambda: self.on_helper("extract"))
+        self.act_helper_globals.triggered.connect(
+            lambda: self.on_helper("globals"))
         self.btn_load_testset.clicked.connect(self.on_load_testset)
+        self.btn_settings.clicked.connect(self.on_settings)
         self.btn_cancel.clicked.connect(self.on_cancel)
         self.btn_open_dir.clicked.connect(self.on_open_dir)
 
@@ -702,16 +1036,23 @@ class MainWindow(QMainWindow):
             self.binary_paths.append(Path(w.path))
 
         n = len(self.binary_paths)
+        configured_root = str(self.settings.get("decomp_output_dir") or "").strip()
         if n == 0:
             self.binary_label.setText("未选择文件")
             self.work_dir = None
         elif n == 1:
             bp = self.binary_paths[0]
-            self.work_dir = str(bp.parent / (bp.stem + "_work"))
+            self.work_dir = (
+                str(Path(configured_root).resolve()) if configured_root
+                else str(bp.parent / (bp.stem + "_work"))
+            )
             self.binary_label.setText(str(bp))
         else:
-            first = self.binary_paths[0]
-            self.work_dir = str(first.parent / "batch_work")
+            if configured_root:
+                self.work_dir = str(Path(configured_root).resolve())
+            else:
+                first = self.binary_paths[0]
+                self.work_dir = str(first.parent / "batch_work")
             self.binary_label.setText("%d 个二进制文件" % n)
 
         self.btn_decompile.setEnabled(n > 0)
@@ -723,7 +1064,11 @@ class MainWindow(QMainWindow):
         self.act_sigfix.setEnabled(n == 1)
         self.act_typefix.setEnabled(n == 1 and self.build_dir is not None
                                     and Path(self.build_dir).exists())
+        self.act_manual_sig.setEnabled(n == 1)
         self.act_rules.setEnabled(n == 1)
+        for act in (self.act_helper_types, self.act_helper_proto,
+                    self.act_helper_data, self.act_helper_globals):
+            act.setEnabled(n == 1)
         if self.work_dir:
             Path(self.work_dir).mkdir(parents=True, exist_ok=True)
 
@@ -815,11 +1160,68 @@ class MainWindow(QMainWindow):
         stem = self.binary_paths[0].stem
         return str(Path(self.work_dir) / (stem + "_build"))
 
+    def _task_env(self):
+        env = dict(os.environ)
+        env["PYTHONUNBUFFERED"] = "1"
+        mapping = {
+            "ghidra_sig_projects": "GHIDRA_SIG_PROJECTS",
+            "llm_model": "LLM_MODEL",
+            "llm_base_url": "LLM_BASE_URL",
+            "llm_api_key": "LLM_API_KEY",
+        }
+        for key, env_key in mapping.items():
+            value = self.settings.get(key)
+            if value:
+                env[env_key] = str(value)
+        return env
+
+    def _opt(self, cmd, key, flag):
+        value = self.settings.get(key)
+        if value not in (None, "", 0, False):
+            cmd.extend([flag, str(value)])
+
+    def _flag(self, cmd, key, flag):
+        if self.settings.get(key):
+            cmd.append(flag)
+
+    def _extra(self, cmd, key):
+        text = str(self.settings.get(key) or "").strip()
+        if not text:
+            return
+        try:
+            cmd.extend(shlex.split(text, posix=True))
+        except ValueError as e:
+            self.append_log("[高级设置] %s 参数解析失败: %s" % (key, e))
+
+    def _project_args(self, cmd):
+        self._opt(cmd, "project_dir", "--project-dir")
+        self._opt(cmd, "project_name", "--project-name")
+
+    def _llm_args(self, cmd, slow=True):
+        self._opt(cmd, "llm_model", "--model")
+        if slow:
+            self._opt(cmd, "llm_slow_model", "--slow-model")
+        self._opt(cmd, "llm_base_url", "--base-url")
+
+    def on_settings(self):
+        dlg = AdvancedDialog(self.settings, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        self.settings = dlg.values()
+        save_gui_settings(self.settings)
+        configured = self.settings.get("ghidra_dir")
+        self.ghidra_dir = configured or find_ghidra_install()
+        if self.binary_paths:
+            self._sync_paths()
+        self.append_log("高级设置已保存: %s" % SETTINGS_PATH)
+        if self.ghidra_dir:
+            self.append_log("Ghidra: %s" % self.ghidra_dir)
+
     def _start_task(self, kind, cmd):
         if self.worker is not None and self.worker.isRunning():
             QMessageBox.warning(self, "提示", "已有任务在运行")
             return
-        self.worker = TaskThread(kind, cmd)
+        self.worker = TaskThread(kind, cmd, env=self._task_env())
         self.worker.log.connect(self.append_log)
         self.worker.done.connect(self.on_task_done)
         self._set_busy(True)
@@ -828,7 +1230,7 @@ class MainWindow(QMainWindow):
     def _set_busy(self, busy):
         for b in (self.btn_decompile, self.btn_build, self.btn_repair_all,
                   self.btn_advanced, self.btn_open, self.btn_dir,
-                  self.btn_map, self.btn_load_testset):
+                  self.btn_map, self.btn_load_testset, self.btn_settings):
             b.setEnabled(not busy)
         for w in (self.file_workers_spin, self.decomp_workers_spin,
                   self.llm_workers_spin, self.typefix_spin, self.reuse_cb,
@@ -853,6 +1255,13 @@ class MainWindow(QMainWindow):
     def on_decompile(self):
         if not self._require_ghidra():
             return
+        if self.settings.get("decomp_single_file") and not self.settings.get(
+            "decomp_output_file"
+        ):
+            QMessageBox.warning(
+                self, "提示", "勾选了单文件输出，请先在高级设置里填写输出路径"
+            )
+            return
         cmd = [sys.executable, str(SCRIPT_DIR / "decompile_binary.py")]
         cmd += [str(p) for p in self.binary_paths]
         cmd += [
@@ -861,6 +1270,29 @@ class MainWindow(QMainWindow):
         ]
         if self.file_workers_spin.value() > 0:
             cmd += ["--parallel", str(self.file_workers_spin.value())]
+        functions = str(self.settings.get("decomp_functions") or "").split()
+        if functions:
+            cmd += ["-f"] + functions
+        self._opt(cmd, "decomp_timeout", "--timeout")
+        self._opt(cmd, "decomp_max_memory", "--max-memory")
+        self._opt(cmd, "decomp_lang", "--lang")
+        self._opt(cmd, "decomp_compiler", "--compiler")
+        self._opt(cmd, "decomp_output_file", "-O")
+        self._opt(cmd, "decomp_resume", "--resume")
+        self._opt(cmd, "decomp_config", "--config")
+        self._opt(cmd, "decomp_log_file", "--log-file")
+        self._flag(cmd, "decomp_no_analyze", "--no-analyze")
+        self._flag(cmd, "decomp_overwrite", "--overwrite")
+        self._flag(cmd, "decomp_recursive", "--recursive")
+        self._flag(cmd, "decomp_follow_symlinks", "--follow-symlinks")
+        self._flag(cmd, "decomp_skip_non_binary", "--skip-non-binary")
+        self._flag(cmd, "decomp_meta", "--meta")
+        self._flag(cmd, "decomp_list_functions", "--list-functions")
+        self._flag(cmd, "decomp_dry_run", "--dry-run")
+        self._flag(cmd, "decomp_single_file", "--single-file")
+        self._flag(cmd, "decomp_mirror", "--mirror")
+        self._project_args(cmd)
+        self._extra(cmd, "decomp_extra")
         cmd += ["--reuse-project" if self.reuse_cb.isChecked()
                 else "--no-reuse-project"]
         cmd += self._ghidra_args()
@@ -874,6 +1306,33 @@ class MainWindow(QMainWindow):
         if self.map_path:
             cmd += ["--map", self.map_path]
         self._start_task("build", cmd)
+
+    def on_helper(self, subcommand):
+        if len(self.binary_paths) != 1 or not self.build_dir:
+            QMessageBox.warning(self, "提示", "请先选择一个二进制文件")
+            return
+        build = Path(self.build_dir)
+        build.mkdir(parents=True, exist_ok=True)
+        base = [sys.executable, str(SCRIPT_DIR / "decompile_helper.py"),
+                subcommand]
+        if subcommand == "types":
+            cmd = base + ["-o", str(build / "ghidra_types.h")]
+        else:
+            if not self.decomp_dir or not Path(self.decomp_dir).exists():
+                QMessageBox.warning(self, "提示", "请先反编译")
+                return
+            outputs = {
+                "prototypes": "function_prototypes.h",
+                "extract": "data_defs.c",
+                "globals": "globals.h",
+            }
+            out = build / outputs[subcommand]
+            if subcommand == "prototypes":
+                cmd = base + [self.decomp_dir, "-o", str(out)]
+            else:
+                cmd = base + [str(self.binary_paths[0]), self.decomp_dir,
+                              "-o", str(out)]
+        self._start_task("helper_" + subcommand, cmd)
 
     def on_repair_all(self):
         if len(self.binary_paths) != 1 or not self.decomp_dir:
@@ -896,17 +1355,57 @@ class MainWindow(QMainWindow):
             "--max-types", str(self.typefix_spin.value()),
             "--llm-workers", str(self.llm_workers_spin.value()),
             "--decompiler-workers", str(self.decomp_workers_spin.value()),
+            "--argcount-min-votes", str(self.settings.get(
+                "argcount_min_votes", 2)),
+            "--argcount-min-ratio", str(self.settings.get(
+                "argcount_min_ratio", 0.9)),
+            "--static-max-iter", str(self.settings.get("static_max_iter", 10)),
         ]
         if self.map_path:
             cmd += ["--map", self.map_path]
         if self.ghidra_dir:
             cmd += ["--ghidra-dir", str(self.ghidra_dir)]
-        if not self.prescreen_cb.isChecked():
+        if not self.prescreen_cb.isChecked() or self.settings.get(
+            "pipe_no_prescreen"
+        ):
             cmd.append("--no-prescreen")
-        if not self.verify_cb.isChecked():
+        if not self.verify_cb.isChecked() or self.settings.get(
+            "pipe_no_verify_types"
+        ):
             cmd.append("--no-verify-types")
         if not self.reuse_cb.isChecked():
             cmd.append("--no-reuse")
+        self._opt(cmd, "pipe_sigs", "--sigs")
+        dump = str(self.settings.get("pipe_sig_dump") or "").split()
+        if dump:
+            cmd += ["--sig-dump"] + dump
+        self._opt(cmd, "static_rules_file", "--static-rules-file")
+        self._opt(cmd, "static_patches", "--static-patches")
+        self._opt(cmd, "static_make_cmd", "--static-make-cmd")
+        self._opt(cmd, "undeclared_log", "--undeclared-log")
+        self._opt(cmd, "jt_max_functions", "--jt-max-functions")
+        self._opt(cmd, "jt_max_cases", "--jt-max-cases")
+        self._opt(cmd, "jt_min_cases", "--jt-min-cases")
+        self._opt(cmd, "jt_timeout", "--jt-timeout")
+        self._opt(cmd, "jt_report", "--jt-report")
+        self._flag(cmd, "jt_dry_run", "--jt-dry-run")
+        self._project_args(cmd)
+        functions = str(self.settings.get("sig_functions") or "").split()
+        if functions:
+            cmd += ["--functions"] + functions
+        self._flag(cmd, "sig_no_sort", "--sig-no-sort")
+        self._flag(cmd, "sig_no_analyze", "--sig-no-analyze")
+        self._flag(cmd, "type_no_analyze", "--type-no-analyze")
+        self._llm_args(cmd)
+        self._flag(cmd, "rule_dry_run", "--rule-dry-run")
+        if not self.settings.get("prototype_fix", True):
+            cmd.append("--no-prototype-fix")
+        self._flag(cmd, "pipe_skip_signatures", "--skip-signatures")
+        self._flag(cmd, "pipe_skip_types", "--skip-types")
+        self._flag(cmd, "pipe_skip_rules", "--skip-rules")
+        self._flag(cmd, "pipe_skip_static", "--skip-static")
+        self._flag(cmd, "pipe_skip_jumptables", "--skip-jumptables")
+        self._extra(cmd, "pipe_extra")
         self._start_task("repair_all", cmd)
 
     def on_repair(self):
@@ -914,12 +1413,47 @@ class MainWindow(QMainWindow):
             sys.executable, str(SCRIPT_DIR / "orchestrator.py"),
             str(self.binary_paths[0]), self.decomp_dir, "-o", self.build_dir,
             "--proposer", self.proposer_box.currentText(),
+            "--max-iter", str(self.settings.get("static_max_iter", 10)),
         ]
         if self.map_path:
             cmd += ["--map", self.map_path]
+        self._opt(cmd, "static_rules_file", "--rules-file")
+        self._opt(cmd, "static_patches", "--patches")
+        self._opt(cmd, "static_make_cmd", "--make-cmd")
+        self._llm_args(cmd, slow=False)
+        self._extra(cmd, "static_extra")
         if self.build_dir and Path(self.build_dir).exists():
             cmd.append("--no-prepare")
         self._start_task("repair", cmd)
+
+    def on_manual_sig(self):
+        if not self._require_ghidra():
+            return
+        if len(self.binary_paths) != 1 or not self.decomp_dir:
+            QMessageBox.warning(self, "提示", "请先选择一个二进制文件")
+            return
+        sigs = str(self.settings.get("pipe_sigs") or "").strip()
+        if not sigs:
+            sigs, _ = QFileDialog.getOpenFileName(
+                self, "选择手工签名 JSON", str(SCRIPT_DIR.parent),
+                "JSON (*.json);;所有文件 (*)",
+            )
+            if not sigs:
+                return
+            self.settings["pipe_sigs"] = sigs
+            save_gui_settings(self.settings)
+        cmd = [
+            sys.executable, str(SCRIPT_DIR / "fix_signatures.py"),
+            str(self.binary_paths[0]),
+            "--signatures", sigs,
+            "-o", self.decomp_dir,
+        ]
+        self._flag(cmd, "sig_no_analyze", "--no-analyze")
+        dump = str(self.settings.get("pipe_sig_dump") or "").split()
+        if dump:
+            cmd += ["--dump"] + dump
+        cmd += self._ghidra_args()
+        self._start_task("manual_sig", cmd)
 
     def on_rules(self):
         if len(self.binary_paths) != 1 or not self.decomp_dir:
@@ -934,9 +1468,18 @@ class MainWindow(QMainWindow):
             "--build-dir", self.build_dir,
             "--skip-signatures", "--skip-types", "--skip-static",
             "--skip-jumptables",
+            "--argcount-min-votes", str(self.settings.get(
+                "argcount_min_votes", 2)),
+            "--argcount-min-ratio", str(self.settings.get(
+                "argcount_min_ratio", 0.9)),
         ]
         if self.map_path:
             cmd += ["--map", self.map_path]
+        self._opt(cmd, "undeclared_log", "--undeclared-log")
+        self._flag(cmd, "rule_dry_run", "--rule-dry-run")
+        if not self.settings.get("prototype_fix", True):
+            cmd.append("--no-prototype-fix")
+        self._extra(cmd, "pipe_extra")
         self._start_task("rules", cmd)
 
     def on_jumptables(self):
@@ -954,6 +1497,14 @@ class MainWindow(QMainWindow):
         ]
         if not self.reuse_cb.isChecked():
             cmd.append("--no-reuse")
+        self._opt(cmd, "jt_max_functions", "--max-functions")
+        self._opt(cmd, "jt_max_cases", "--max-cases")
+        self._opt(cmd, "jt_min_cases", "--min-cases")
+        self._opt(cmd, "jt_timeout", "--timeout")
+        self._opt(cmd, "jt_report", "--report")
+        self._flag(cmd, "jt_dry_run", "--dry-run")
+        self._project_args(cmd)
+        self._extra(cmd, "jt_extra")
         cmd += self._ghidra_args()
         self._start_task("jumptables", cmd)
 
@@ -968,13 +1519,23 @@ class MainWindow(QMainWindow):
             "--decompiler-workers", str(self.decomp_workers_spin.value()),
             "-o", self.decomp_dir,
         ]
+        functions = str(self.settings.get("sig_functions") or "").split()
+        if functions:
+            cmd += ["--functions"] + functions
         build_exists = bool(self.build_dir and Path(self.build_dir).exists())
         if self.prescreen_cb.isChecked() and build_exists:
             cmd.append("--prescreen")
         if build_exists:
-            cmd += ["--build-dir", self.build_dir, "--verify"]
+            cmd += ["--build-dir", self.build_dir]
+            if self.settings.get("sig_verify", True):
+                cmd.append("--verify")
             if self.map_path:
                 cmd += ["--map", self.map_path]
+        self._flag(cmd, "sig_no_sort", "--no-sort")
+        self._flag(cmd, "sig_no_analyze", "--no-analyze")
+        self._project_args(cmd)
+        self._llm_args(cmd)
+        self._extra(cmd, "sig_extra")
         if not self.reuse_cb.isChecked():
             cmd += ["--no-reuse"]
         cmd += self._ghidra_args()
@@ -998,6 +1559,10 @@ class MainWindow(QMainWindow):
         ]
         if self.verify_cb.isChecked():
             cmd += ["--verify"]
+        self._flag(cmd, "type_no_analyze", "--no-analyze")
+        self._project_args(cmd)
+        self._llm_args(cmd)
+        self._extra(cmd, "type_extra")
         if not self.reuse_cb.isChecked():
             cmd += ["--no-reuse"]
         cmd += self._ghidra_args()

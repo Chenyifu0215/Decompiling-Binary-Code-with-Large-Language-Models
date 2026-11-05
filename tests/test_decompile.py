@@ -25,6 +25,8 @@ import llm as llm_mod
 import fix_argcount as fa
 import fix_signatures_llm as fsllm
 import fix_undeclared as fu
+import fix_prototypes as fp
+import repair_pipeline as rp
 import decompile_binary as db
 
 BINARY = os.path.join(HERE, "test_complex.o")
@@ -34,6 +36,41 @@ DECOMP_DIR = os.path.join(HERE, "test_out_fixed")
 # =========================================================================== #
 # 一、核心纯函数单元测试
 # =========================================================================== #
+
+class TestPrototypeSanitizer:
+    def test_int_struct_removes_int(self):
+        text = "extern int f(char *u,int struct widget,int *g);\n"
+        out, changed = fp.sanitize_text(text)
+        assert changed == 1
+        assert "int struct" not in out
+        assert "struct widget" in out
+
+    def test_ghidra_type_before_struct_removed(self):
+        text = "extern undefined8 f(undefined8 struct widget);\n"
+        out, changed = fp.sanitize_text(text)
+        assert changed == 1
+        assert "struct widget" in out
+        assert "undefined8 struct" not in out
+
+    def test_valid_specs_untouched(self):
+        text = ("extern struct widget *f(void);\n"
+                "extern long long g(unsigned long x);\n")
+        out, changed = fp.sanitize_text(text)
+        assert changed == 0
+        assert out == text
+
+    def test_pipeline_rule_args(self):
+        steps = rp.rule_steps(
+            "build", "bin", argcount_min_ratio=0.75,
+            argcount_min_votes=3, prototype_fix=True, dry_run=True,
+        )
+        names = [name for name, _ in steps]
+        joined = "\n".join(" ".join(str(x) for x in cmd) for _, cmd in steps)
+        assert "规则修复：原型" in names
+        assert "--min-ratio 0.75" in joined
+        assert "--min-votes 3" in joined
+        assert joined.count("--dry-run") >= 3
+
 
 class TestSliceSyntax:
     def test_slice_8(self):

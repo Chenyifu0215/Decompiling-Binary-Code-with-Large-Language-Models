@@ -77,9 +77,11 @@ def resolve_ghidra_dir(explicit):
         return None
 
 
-def rule_steps(build_dir, binary):
-    """规则修复链：冲突 -> 未声明 -> 参数数 -> 位运算。"""
-    return [
+def rule_steps(build_dir, binary, argcount_min_ratio=0.9,
+               argcount_min_votes=2, prototype_fix=True,
+               dry_run=False, undeclared_log=None):
+    """规则修复链：冲突 -> 未声明 -> 原型 -> 参数数 -> 位运算。"""
+    steps = [
         ("规则修复：冲突", [
             PYTHON, SCRIPT_DIR / "fix_conflicts.py", str(build_dir),
         ]),
@@ -87,13 +89,33 @@ def rule_steps(build_dir, binary):
             PYTHON, SCRIPT_DIR / "fix_undeclared.py",
             str(binary), str(build_dir),
         ]),
-        ("规则修复：参数数", [
-            PYTHON, SCRIPT_DIR / "fix_argcount.py", str(build_dir),
-        ]),
-        ("规则修复：位运算", [
-            PYTHON, SCRIPT_DIR / "fix_binary_ops.py", str(build_dir),
-        ]),
     ]
+    if dry_run:
+        steps[0][1].append("--dry-run")
+    if undeclared_log:
+        steps[1][1] += ["--log", str(Path(undeclared_log).resolve())]
+    if prototype_fix:
+        proto = [PYTHON, SCRIPT_DIR / "fix_prototypes.py", str(build_dir)]
+        if dry_run:
+            proto.append("--dry-run")
+        steps.append(("规则修复：原型", proto))
+    argcount = [
+        PYTHON, SCRIPT_DIR / "fix_argcount.py", str(build_dir),
+        "--min-ratio", str(argcount_min_ratio),
+        "--min-votes", str(argcount_min_votes),
+    ]
+    if dry_run:
+        argcount.append("--dry-run")
+    binary_ops = [
+        PYTHON, SCRIPT_DIR / "fix_binary_ops.py", str(build_dir),
+    ]
+    if dry_run:
+        binary_ops.append("--dry-run")
+    steps += [
+        ("规则修复：参数数", argcount),
+        ("规则修复：位运算", binary_ops),
+    ]
+    return steps
 
 
 def main():
@@ -103,11 +125,27 @@ def main():
     ap.add_argument("--build-dir", default=None)
     ap.add_argument("--map", default=None)
     ap.add_argument("--ghidra-dir", default=None)
+    ap.add_argument("--project-dir", default=None)
+    ap.add_argument("--project-name", default=None)
     ap.add_argument("--proposer", choices=["fallback", "llm"], default="fallback")
     ap.add_argument("--max-signatures", type=int, default=50)
     ap.add_argument("--max-types", type=int, default=50)
     ap.add_argument("--llm-workers", type=int, default=4)
     ap.add_argument("--decompiler-workers", type=int, default=0)
+    ap.add_argument("--functions", nargs="*", default=None)
+    ap.add_argument("--sig-dump", nargs="*", default=None)
+    ap.add_argument("--sig-no-sort", action="store_true")
+    ap.add_argument("--sig-no-analyze", action="store_true")
+    ap.add_argument("--type-no-analyze", action="store_true")
+    ap.add_argument("--model", default=None)
+    ap.add_argument("--slow-model", default=None)
+    ap.add_argument("--base-url", default=None)
+    ap.add_argument("--jt-max-functions", type=int, default=0)
+    ap.add_argument("--jt-max-cases", type=int, default=0)
+    ap.add_argument("--jt-min-cases", type=int, default=0)
+    ap.add_argument("--jt-timeout", type=int, default=0)
+    ap.add_argument("--jt-dry-run", action="store_true")
+    ap.add_argument("--jt-report", default=None)
     ap.add_argument("--no-prescreen", action="store_true")
     ap.add_argument("--no-verify-types", action="store_true")
     ap.add_argument("--no-reuse", action="store_true")
@@ -118,6 +156,15 @@ def main():
     ap.add_argument("--skip-jumptables", action="store_true")
     ap.add_argument("--sigs", default=None,
                     help="手工签名 JSON（sigs.json）；给出时在 LLM 签名前回灌")
+    ap.add_argument("--argcount-min-ratio", type=float, default=0.9)
+    ap.add_argument("--argcount-min-votes", type=int, default=2)
+    ap.add_argument("--no-prototype-fix", action="store_true")
+    ap.add_argument("--rule-dry-run", action="store_true")
+    ap.add_argument("--undeclared-log", default=None)
+    ap.add_argument("--static-max-iter", type=int, default=10)
+    ap.add_argument("--static-rules-file", default=None)
+    ap.add_argument("--static-patches", default=None)
+    ap.add_argument("--static-make-cmd", default=None)
     args = ap.parse_args()
 
     binary = Path(args.binary).resolve()
@@ -127,6 +174,27 @@ def main():
     )
     map_path = str(Path(args.map).resolve()) if args.map else None
     ghidra_dir = resolve_ghidra_dir(args.ghidra_dir)
+    project_args = []
+    if args.project_dir:
+        project_args += ["--project-dir", str(Path(args.project_dir).resolve())]
+    if args.project_name:
+        project_args += ["--project-name", args.project_name]
+    llm_args = []
+    if args.model:
+        llm_args += ["--model", args.model]
+    if args.slow_model:
+        llm_args += ["--slow-model", args.slow_model]
+    if args.base_url:
+        llm_args += ["--base-url", args.base_url]
+    jt_args = []
+    if args.jt_max_functions:
+        jt_args += ["--max-functions", str(args.jt_max_functions)]
+    if args.jt_max_cases:
+        jt_args += ["--max-cases", str(args.jt_max_cases)]
+    if args.jt_min_cases:
+        jt_args += ["--min-cases", str(args.jt_min_cases)]
+    if args.jt_timeout:
+        jt_args += ["--timeout", str(args.jt_timeout)]
 
     if not binary.is_file():
         print("binary not found: %s" % binary, flush=True)
@@ -141,14 +209,16 @@ def main():
     plan.append("生成工程")
     if not args.skip_rules:
         plan.append("冲突预修复")
-    if args.sigs:
+    if args.sigs and not args.skip_signatures:
         plan.append("手工签名")
     if not args.skip_signatures and ghidra_dir:
         plan.append("LLM签名")
-    if not args.skip_rules:
-        plan.append("规则链")
+    if not args.no_prototype_fix:
+        plan.append("原型校验")
     if not args.skip_types and ghidra_dir:
         plan.append("LLM类型")
+    if not args.skip_rules:
+        plan.append("规则链")
     if not args.skip_static:
         plan.append("静态修复")
     plan.append("编译")
@@ -158,13 +228,19 @@ def main():
 
     force_build = False
     if not args.skip_jumptables and ghidra_dir:
-        fd, report_name = tempfile.mkstemp(prefix="jumptables_", suffix=".json")
-        os.close(fd)
-        report = Path(report_name)
+        own_report = not args.jt_report
+        if own_report:
+            fd, report_name = tempfile.mkstemp(prefix="jumptables_", suffix=".json")
+            os.close(fd)
+            report = Path(report_name)
+        else:
+            report = Path(args.jt_report).resolve()
         cmd = [
             PYTHON, SCRIPT_DIR / "fix_jumptables.py", str(binary), str(decomp_dir),
             "--report", str(report), "--ghidra-dir", ghidra_dir,
-        ]
+        ] + jt_args + project_args
+        if args.jt_dry_run:
+            cmd.append("--dry-run")
         if args.no_reuse:
             cmd.append("--no-reuse")
         code = run_step("跳转表重建", cmd)
@@ -174,7 +250,8 @@ def main():
                 fixed = json.loads(report.read_text(encoding="utf-8")).get("fixed", 0)
             except (OSError, ValueError):
                 fixed = 0
-        report.unlink(missing_ok=True)
+        if own_report:
+            report.unlink(missing_ok=True)
         if fixed:
             force_build = True
             print("[一键修复] 跳转表修复了 %d 个函数，将重建工程" % fixed, flush=True)
@@ -208,11 +285,16 @@ def main():
         elif not ghidra_dir:
             print("[一键修复] 未找到 Ghidra，跳过手工签名", flush=True)
         else:
-            code = run_step("手工签名回灌", [
+            manual_cmd = [
                 PYTHON, SCRIPT_DIR / "fix_signatures.py", str(binary),
                 "--signatures", str(sig_path), "-o", str(decomp_dir),
                 "--ghidra-dir", ghidra_dir,
-            ])
+            ]
+            if args.sig_no_analyze:
+                manual_cmd.append("--no-analyze")
+            if args.sig_dump:
+                manual_cmd += ["--dump"] + args.sig_dump
+            code = run_step("手工签名回灌", manual_cmd)
             if code != 0:
                 print("[一键修复] 手工签名未成功，继续后续步骤", flush=True)
             code = run_step("手工签名后重建工程", helper_cmd(
@@ -230,7 +312,13 @@ def main():
             "--llm-workers", str(args.llm_workers),
             "--decompiler-workers", str(args.decompiler_workers),
             "--ghidra-dir", ghidra_dir,
-        ]
+        ] + project_args + llm_args
+        if args.functions:
+            cmd += ["--functions"] + args.functions
+        if args.sig_no_sort:
+            cmd.append("--no-sort")
+        if args.sig_no_analyze:
+            cmd.append("--no-analyze")
         if not args.no_prescreen:
             cmd.append("--prescreen")
         if args.no_reuse:
@@ -248,6 +336,13 @@ def main():
     else:
         print("[一键修复] 未找到 Ghidra，跳过签名修复", flush=True)
 
+    if not args.no_prototype_fix:
+        run_step("原型校验", [
+            PYTHON, SCRIPT_DIR / "fix_prototypes.py", str(build_dir),
+        ])
+    else:
+        print("[一键修复] 跳过原型校验", flush=True)
+
     if not args.skip_types and ghidra_dir:
         cmd = [
             PYTHON, SCRIPT_DIR / "fix_types_llm.py", str(binary),
@@ -256,7 +351,9 @@ def main():
             "--max-functions", str(args.max_types),
             "--llm-workers", str(args.llm_workers),
             "--ghidra-dir", ghidra_dir,
-        ]
+        ] + project_args + llm_args
+        if args.type_no_analyze:
+            cmd.append("--no-analyze")
         if not args.no_verify_types:
             cmd.append("--verify")
         if args.no_reuse:
@@ -270,7 +367,14 @@ def main():
         print("[一键修复] 未找到 Ghidra，跳过类型修复", flush=True)
 
     if not args.skip_rules:
-        for name, cmd in rule_steps(build_dir, binary):
+        for name, cmd in rule_steps(
+            build_dir, binary,
+            argcount_min_ratio=args.argcount_min_ratio,
+            argcount_min_votes=args.argcount_min_votes,
+            prototype_fix=not args.no_prototype_fix,
+            dry_run=args.rule_dry_run,
+            undeclared_log=args.undeclared_log,
+        ):
             run_step(name, cmd)
     else:
         print("[一键修复] 跳过规则修复链", flush=True)
@@ -282,9 +386,20 @@ def main():
             "-o", str(build_dir),
             "--proposer", args.proposer,
             "--no-prepare",
+            "--max-iter", str(args.static_max_iter),
         ]
         if map_path:
             cmd += ["--map", map_path]
+        if args.model:
+            cmd += ["--model", args.model]
+        if args.base_url:
+            cmd += ["--base-url", args.base_url]
+        if args.static_rules_file:
+            cmd += ["--rules-file", str(Path(args.static_rules_file).resolve())]
+        if args.static_patches:
+            cmd += ["--patches", str(Path(args.static_patches).resolve())]
+        if args.static_make_cmd:
+            cmd += ["--make-cmd", args.static_make_cmd]
         code = run_step("静态修复", cmd)
         if code != 0:
             print("[一键修复] 静态修复未收敛，继续最终编译", flush=True)
