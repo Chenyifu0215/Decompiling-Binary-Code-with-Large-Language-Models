@@ -118,8 +118,18 @@ Make the smallest justified source correction. Each old substring must occur
 exactly once. Edit only allowed_files. Do not change tests, build flags or the
 oracle; do not disable sanitizer checks, special-case test inputs or suppress
 errors by exiting early. Preserve behavior for previously passing cases.
-If evidence is insufficient, return {"patches": []}. This is runtime repair,
-not a request to rewrite or rename the program. Expected stdout is base64.
+Expected and observed output are readable previews; stdout_diff uses a zero-based
+byte offset. Fix the earliest supported data-flow, type-width or signedness root
+cause. Do not invent fields, external calls or new defensive branches to hide a
+mismatch. Source line numbers are annotations, not part of exact replacement
+strings. If evidence is insufficient, return {"patches": []}.
+"""
+
+
+RUNTIME_COMPILE_PROMPT = RUNTIME_PROMPT + """
+The candidate failed to compile. Correct only the reported compile errors in
+candidate source; exact replacements refer to that candidate, not the baseline.
+Keep the intended runtime correction and do not change compiler flags or tests.
 """
 
 
@@ -277,6 +287,11 @@ def _cache_store(key, data):
         pass
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class LLMProposer:
     def __init__(self, base_url=None, api_key=None, model=None, timeout=120):
         self.base_url = (
@@ -332,7 +347,11 @@ class LLMProposer:
             },
         )
         self.stats["calls"] += 1
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        # Do not let extended feedback or credentials follow redirects to another URL.
+        open_request = (urllib.request.build_opener(_NoRedirect).open
+                        if system in (RUNTIME_PROMPT, RUNTIME_COMPILE_PROMPT) and self.runtime_feedback_enabled()
+                        else urllib.request.urlopen)
+        with open_request(req, timeout=self.timeout) as resp:
             raw_body = resp.read(4 * 1024 * 1024 + 1)
         if len(raw_body) > 4 * 1024 * 1024:
             raise RuntimeError("LLM response exceeds 4 MiB limit")
@@ -370,11 +389,27 @@ class LLMProposer:
         _cache_store(key, data)
         return data
 
+    def runtime_feedback_enabled(self):
+        """Extended runtime feedback is opt-in, never sent to the default endpoint."""
+        url = os.environ.get("LLM_BASE_URL", "").strip().rstrip("/")
+        key = os.environ.get("LLM_API_KEY", "")
+        return bool(url and key.strip() and url == self.base_url and key == self.api_key)
+
     def propose_runtime_fix(self, evidence, max_tokens=2000):
         """Runtime-specific interface; the controller owns budgets and acceptance."""
+        if not self.runtime_feedback_enabled():
+            evidence = {k: v for k, v in evidence.items() if k not in ("previous_attempts", "compile_errors", "patch_diff")}
+        return self._propose_runtime(RUNTIME_PROMPT, evidence, max_tokens)
+
+    def propose_runtime_compile_fix(self, evidence, max_tokens=2000):
+        if not self.runtime_feedback_enabled():
+            raise RuntimeError("Compile feedback requires explicit LLM_BASE_URL and LLM_API_KEY")
+        return self._propose_runtime(RUNTIME_COMPILE_PROMPT, evidence, max_tokens)
+
+    def _propose_runtime(self, prompt, evidence, max_tokens):
         if not self._available():
             raise RuntimeError("Runtime repair requires LLM_API_KEY")
-        response = self._chat_json(RUNTIME_PROMPT, json.dumps(evidence, ensure_ascii=False),
+        response = self._chat_json(prompt, json.dumps(evidence, ensure_ascii=False),
                                    max_tokens=max_tokens)
         if not isinstance(response, dict) or not isinstance(response.get("patches"), list):
             raise ValueError("runtime response must contain a patches array")

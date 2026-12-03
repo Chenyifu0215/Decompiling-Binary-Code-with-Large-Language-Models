@@ -38,8 +38,9 @@ def load_config(path):
         "execution": {"timeout_seconds": 3, "instrumented_timeout_seconds": 10,
                       "max_output_bytes": 1048576, "reference_repeats": 2,
                       "compare_stderr": False, "environment": {}},
-        "tests": {"repair_manifest": None},
+        "tests": {"repair_manifest": None, "regression_manifest": None},
         "repair": {"proposer": "none", "replay_file": None, "max_attempts": 10,
+                   "max_compile_retries": 0, "allow_functional_exploration": False,
                    "max_no_progress": 3, "max_llm_calls": 10, "max_total_tokens": 30000,
                    "max_completion_tokens": 2000, "max_files_per_patch": 3,
                    "max_total_seconds": 600},
@@ -51,7 +52,7 @@ def load_config(path):
         if not isinstance(supplied, dict) or set(supplied) - set(default):
             raise ValueError("unknown or invalid settings in " + section)
         c[section] = default | supplied
-    for section, keys in {"target": ["source_dir", "reference_binary"], "tests": ["repair_manifest"],
+    for section, keys in {"target": ["source_dir", "reference_binary"], "tests": ["repair_manifest", "regression_manifest"],
                           "repair": ["replay_file"], "artifacts": ["output_dir"]}.items():
         for key in keys:
             value = c[section][key]
@@ -84,11 +85,15 @@ def load_config(path):
         raise ValueError("build.libraries must contain library names")
     for section in ("build", "execution", "repair"):
         for key, value in c[section].items():
-            if key.startswith("max_") or key.endswith("seconds") or key == "reference_repeats":
+            if key == "max_compile_retries":
+                if type(value) is not int or not 0 <= value <= 5:
+                    raise ValueError("repair.max_compile_retries must be an integer from 0 to 5")
+            elif key.startswith("max_") or key.endswith("seconds") or key == "reference_repeats":
                 positive(value, section + "." + key)
     if c["execution"]["reference_repeats"] < 2:
         raise ValueError("reference_repeats must be >= 2")
-    for section, key in (("execution", "compare_stderr"), ("artifacts", "keep_rejected_candidates")):
+    for section, key in (("execution", "compare_stderr"), ("artifacts", "keep_rejected_candidates"),
+                         ("repair", "allow_functional_exploration")):
         if not isinstance(c[section][key], bool):
             raise ValueError(section + "." + key + " must be boolean")
     env = c["execution"]["environment"]
@@ -100,6 +105,12 @@ def load_config(path):
         raise ValueError("repair.proposer must be none, replay or llm")
     if c["repair"]["proposer"] == "replay" and not c["repair"]["replay_file"]:
         raise ValueError("replay requires repair.replay_file")
+    if c["repair"]["max_compile_retries"] and c["repair"]["proposer"] not in ("replay", "llm"):
+        raise ValueError("compile retries require replay or llm mode")
+    if c["repair"]["allow_functional_exploration"] and c["repair"]["proposer"] != "replay":
+        raise ValueError("functional exploration requires offline replay mode")
+    if c["tests"]["regression_manifest"] and c["repair"]["proposer"] == "llm":
+        raise ValueError("fixed regression manifests are only supported in offline modes")
     return c
 
 
