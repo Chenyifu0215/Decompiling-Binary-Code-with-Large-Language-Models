@@ -28,6 +28,16 @@ Ghidra 静态反编译修复工程 - 使用说明 (work.txt)
   orchestrator.py         静态编译修复闭环（fallback 规则库 / LLM 补丁）
   repair_pipeline.py      一键修复（跳转表 -> 工程 -> 冲突 -> 手工签名 -> LLM签名
                           -> 重建 -> 规则链 -> LLM类型 -> 静态 -> 编译）
+  stubgen.py              M0 桩生成：编译失败函数 -> weak ABI 桩 + manifest + harness main
+  link_stage.py           链接门禁（默认严格：缺 .o 即失败，禁止桩/合成 main；
+                          --allow-stubs/--allow-synthetic-main 仅 smoke）、
+                          auto libs、LAB_* 地址映射、真实入口、data_overrides
+  diff_harness.py         M1 差分：原程序 rc 必须为 0；PASS/FAIL/INCOMPLETE，
+                          INCOMPLETE 默认失败（--allow-incomplete 仅诊断）
+  sig_txn.py              签名事务：快照 .rep/decomp/build -> 签名 -> 重编 -> 变差回滚；
+                          默认 make clean；--no-project-snapshot/--no-clean 可关
+  proto_check.py          L1 原型检查：调用实参数 vs function_prototypes.h，
+                          输出 TOO_FEW/TOO_MANY
   llm.py                  LLM proposer 模块（DeepSeek 调用 + fallback 规则库）
   patch.py                补丁引擎（replace/regex，可重放）
   decompile_gui.py        桌面 GUI（并行反编译 + 复用分析 + 生成工程 + 静态/签名/类型修复）
@@ -117,6 +127,9 @@ Ghidra 静态反编译修复工程 - 使用说明 (work.txt)
   修复能力（生成工程时自动应用）：
     - slice 语法修复           auVar3._8_8_ -> *(undefined8 *)((char *)auVar3 + 8)
     - 数组赋值修复             arr = expr      -> *(undefined8 *)arr = expr
+    - 聚合零值赋值修复         (_union_N)0x0   -> memset(&lhs, 0, sizeof(lhs))
+    - 数组 cast 支持任意长度   (undefined1 [16])0x0 -> (unsigned long long)0x0
+    - >8 字节向量类型          undefined9..undefined16 typedef（标量近似）
     - struct 裸名改写          stat *p         -> struct stat *p
     - 冲突结构体声明           stat local_d0   -> struct stat local_d0
     - 签名分行合并             undefined1 [16]\n\nfunc -> 同一行
@@ -238,7 +251,7 @@ Ghidra 静态反编译修复工程 - 使用说明 (work.txt)
 六、测试
 --------------------------------------------------------------------------------
   python -m pytest tests -q
-  预期：120 passed
+  预期：430 passed
 
 七、注意事项
 --------------------------------------------------------------------------------
