@@ -23,6 +23,7 @@ import orchestrator as orch
 import patch as patch_mod
 import llm as llm_mod
 import fix_argcount as fa
+import fix_binary_ops as fbo
 import fix_signatures_llm as fsllm
 import fix_undeclared as fu
 import fix_prototypes as fp
@@ -36,6 +37,13 @@ DECOMP_DIR = os.path.join(HERE, "test_out_fixed")
 # =========================================================================== #
 # 一、核心纯函数单元测试
 # =========================================================================== #
+
+def test_undeclared_no_binary_call_heuristic(tmp_path):
+    (tmp_path / "f.c").write_text(
+        "void f(void) { missing_fn(1, 2); data_symbol; }\n", encoding="utf-8")
+    assert fu._looks_like_call(tmp_path, "missing_fn") is True
+    assert fu._looks_like_call(tmp_path, "data_symbol") is False
+
 
 class TestPrototypeSanitizer:
     def test_int_struct_removes_int(self):
@@ -67,9 +75,15 @@ class TestPrototypeSanitizer:
         names = [name for name, _ in steps]
         joined = "\n".join(" ".join(str(x) for x in cmd) for _, cmd in steps)
         assert "规则修复：原型" in names
-        assert "--min-ratio 0.75" in joined
-        assert "--min-votes 3" in joined
+        assert "--min-ratio" not in joined
+        assert "--min-votes" not in joined
         assert joined.count("--dry-run") >= 3
+
+    def test_pipeline_rule_undeclared_log(self):
+        steps = rp.rule_steps("build", "bin", undeclared_log="undeclared.log")
+        commands = dict(steps)
+        cmd = commands["规则修复：未声明"]
+        assert cmd[-2:] == ["--log", os.path.abspath("undeclared.log")]
 
 
 class TestSliceSyntax:
@@ -237,6 +251,11 @@ class TestArrayCasts:
         out = dh._repair_array_casts("*(char (*) [8])(p + 6) = v;")
         assert out == "*(unsigned long long *)(p + 6) = v;"
 
+    def test_16_byte_array_cast(self):
+        # bbbq 实况：`(undefined1  [16])0x0`（两个空格、16 字节）
+        out = dh._repair_array_casts("x = (undefined1  [16])0x0;")
+        assert out == "x = (unsigned long long)0x0;"
+
 
 class TestAggregateCasts:
     def test_union_local_gets_address(self):
@@ -255,12 +274,53 @@ class TestAggregateCasts:
         assert dh._repair_aggregate_casts(text) == text
 
 
+class TestAggregateZeroCasts:
+    def test_union_zero_assignment_uses_memset(self):
+        text = "local_48.__value = (_union_27)0x0;"
+        assert dh._repair_aggregate_zero_casts(text) == \
+            "memset(&local_48.__value, 0, sizeof(local_48.__value));"
+
+    def test_struct_zero_assignment(self):
+        text = "x = (struct foo)0;"
+        assert dh._repair_aggregate_zero_casts(text) == \
+            "memset(&x, 0, sizeof(x));"
+
+    def test_non_assignment_zero_cast(self):
+        text = "if (x == (union foo)0) {}"
+        assert dh._repair_aggregate_zero_casts(text) == \
+            "if (x == (union foo){0}) {}"
+
+    def test_nonzero_cast_untouched(self):
+        text = "x = (int)0x0;"
+        assert dh._repair_aggregate_zero_casts(text) == text
+
+
+class TestDoubleUnderscoreGlobals:
+    def test_maps_to_symbol_table_name(self):
+        text = "p = &__DT_INIT_ARRAY;"
+        assert dh._repair_global_names(text, {"DT_INIT_ARRAY"}) == \
+            "p = &DT_INIT_ARRAY;"
+
+    def test_unknown_untouched(self):
+        assert dh._repair_global_names("x = __DT_FOO;", {"BAR"}) == "x = __DT_FOO;"
+
+
 class TestTypesTemplate:
     def test_includes_elf_h(self):
         assert "#include <elf.h>" in dh.GHIDRA_TYPES_TEMPLATE
 
     def test_defines_destr_function(self):
         assert "__destr_function" in dh.GHIDRA_TYPES_TEMPLATE
+
+    def test_defines_wide_undefined(self):
+        for n in (9, 12, 16):
+            assert "undefined%d;" % n in dh.GHIDRA_TYPES_TEMPLATE
+
+    def test_defines_uint16_for_patched_decompiler(self):
+        assert "typedef unsigned __int128 uint16;" in dh.GHIDRA_TYPES_TEMPLATE
+
+    def test_zext816_zero_extends_instead_of_shifting(self):
+        assert "#define ZEXT816(x) ((uint16)(x))" in dh.GHIDRA_TYPES_TEMPLATE
 
 
 class TestUndefinedRefs:
@@ -278,6 +338,15 @@ class TestUndefinedRefs:
     def test_collect_excludes_known(self):
         log = "undefined reference to `foo'\nundefined reference to `bar'\n"
         assert fu.collect_undefined_refs(log, exclude={"foo"}) == ["bar"]
+
+
+class TestUndeclaredSkip:
+    def test_libc_internal_skipped(self):
+        assert fu._is_skipped("__errno_location") is True
+
+    def test_ghidra_dt_symbol_not_skipped(self):
+        assert fu._is_skipped("__DT_INIT_ARRAY") is False
+        assert fu._is_skipped("__DT_FINI_ARRAY") is False
 
 
 class TestStackRefs:
@@ -353,6 +422,15 @@ class TestReturnLastCall:
         out = dh._return_last_call(text)
         assert "return if" not in out
         assert "return h();" in out
+
+    def test_void_callee_not_wrapped(self):
+        # cat FUN_00104850 实况：FUN_00104730 返回 void，不能变成 return
+        text = "undefined8 f(void)\n{\n  FUN_00104730(0, p1, p2);\n  return;\n}"
+        assert dh._return_last_call(text, {"FUN_00104730"}) == text
+
+    def test_nonvoid_callee_still_wrapped(self):
+        text = "undefined8 f(void)\n{\n  g(1);\n  return;\n}"
+        assert "return g(1);" in dh._return_last_call(text, {"other"})
 
 
 class TestMergeSplitArrayReturn:
@@ -444,6 +522,104 @@ class TestParseErrors:
         errs = orch.parse_errors("f.c:1:1: warning: unused\n")
         assert errs[0]["kind"] == "warning"
 
+    def test_static_compile_errors_exclude_linker_symbols(self):
+        out = (
+            "foo.c:12:5: error: too many arguments\n"
+            "/usr/bin/ld: bar.c:(.text+0xd): undefined reference to `x'\n"
+            "collect2: error: ld returned 1 exit status\n"
+        )
+        errs = orch.static_compile_errors(orch.parse_errors(out))
+        assert len(errs) == 1
+        assert errs[0]["file"] == "foo.c"
+        assert errs[0]["line"] == 12
+
+    def test_repair_loop_rolls_back_regression(self, monkeypatch, tmp_path):
+        source = tmp_path / "f.c"
+        source.write_text("bad0 bad1 bad2\n", encoding="utf-8")
+        patch_file = tmp_path / "patches.json"
+
+        class Proposer:
+            def __init__(self):
+                self.calls = 0
+
+            def propose(self, errors, build_dir):
+                self.calls += 1
+                if self.calls == 1:
+                    return [{"op": "replace", "file": "f.c",
+                             "old": "bad0", "new": "good0"}]
+                return [{"op": "replace", "file": "f.c",
+                         "old": "good0", "new": "bad0 badX"}]
+
+        def fake_compile(_build_dir, _make_cmd=None):
+            count = source.read_text(encoding="utf-8").count("bad")
+            errors = [{"file": "f.c", "line": index + 1, "col": 1,
+                       "kind": "error", "message": "bad"}
+                      for index in range(count)]
+            return count == 0, errors
+
+        monkeypatch.setattr(orch, "compile_build", fake_compile)
+        rc, report = orch.run_repair_loop(
+            tmp_path, patch_file, Proposer(), max_iter=3,
+            stagnation_rounds=1, no_prepare=True,
+            report_path=tmp_path / "report.json")
+        assert rc == 1
+        assert source.read_text(encoding="utf-8") == "good0 bad1 bad2\n"
+        assert report["best_errors"] == 2
+        assert [item["status"] for item in report["rounds"]] == [
+            "accepted", "rolled-back"]
+        assert report["status"] == "stagnation"
+
+    def test_repair_loop_skips_bad_patch_and_keeps_valid_ones(
+            self, monkeypatch, tmp_path):
+        source = tmp_path / "f.c"
+        source.write_text("bad0 bad1 bad2\n", encoding="utf-8")
+        patch_file = tmp_path / "patches.json"
+
+        class Proposer:
+            def propose(self, errors, build_dir):
+                return [
+                    {"op": "replace", "file": "f.c",
+                     "old": "bad0", "new": "good0"},
+                    {"op": "replace", "file": "f.c",
+                     "old": "missing", "new": "unused"},
+                ]
+
+        def fake_compile(_build_dir, _make_cmd=None):
+            count = source.read_text(encoding="utf-8").count("bad")
+            errors = [{"file": "f.c", "line": index + 1, "col": 1,
+                       "kind": "error", "message": "bad"}
+                      for index in range(count)]
+            return count == 0, errors
+
+        monkeypatch.setattr(orch, "compile_build", fake_compile)
+        rc, report = orch.run_repair_loop(
+            tmp_path, patch_file, Proposer(), max_iter=1,
+            no_prepare=True, report_path=tmp_path / "report.json")
+        assert rc == 1
+        assert source.read_text(encoding="utf-8") == "good0 bad1 bad2\n"
+        assert report["rounds"][0]["status"] == "accepted"
+        assert len(report["rounds"][0]["skipped_patches"]) == 1
+
+
+# --------------------------------------------------------------------------- #
+# fix_binary_ops: 报错行 cast 改写
+# --------------------------------------------------------------------------- #
+
+class TestRewriteBinaryLine:
+    def test_simple_ident_operands(self):
+        out = fbo._rewrite_line("x = ptr >> n;")
+        assert "(unsigned long)ptr" in out and "(unsigned long)n" in out
+
+    def test_tail_operand_after_complex_lhs(self):
+        # t3_calls 实况：左侧是整段表达式，右侧是指针变量
+        src = ("iVar2 = ((unsigned long)iVar3 * (unsigned long)0x1f + 7U ^ "
+               "(unsigned long)iVar3 >> (unsigned long)3) - iVar2;")
+        out = fbo._rewrite_line(src)
+        assert out.endswith("- (unsigned long)iVar2;")
+
+    def test_plain_line_untouched(self):
+        assert fbo._rewrite_line("return x;") == "return x;"
+
 
 # --------------------------------------------------------------------------- #
 # fix_signatures_llm: 类型名映射 / 名称过滤
@@ -459,13 +635,39 @@ class TestNormalizeType:
     def test_no_double_map(self):
         assert fsllm._normalize_type("long long x") == "long long x"
 
+    def test_drop_noreturn(self):
+        # Ghidra C parser 不接受 "noreturn void" 作为返回类型
+        assert fsllm._normalize_type("noreturn void") == "void"
+        assert fsllm._normalize_type("  noreturn undefined") == "undefined"
+
+
+class TestCollectFunctions:
+    def test_legacy_limit_does_not_truncate_candidates(self):
+        class Func:
+            def __init__(self, name):
+                self.name = name
+
+            def getName(self):
+                return self.name
+
+        class Manager:
+            def getFunctions(self, forward=True):
+                return iter(Func("FUN_%d" % i) for i in range(80))
+
+        class Program:
+            def getFunctionManager(self):
+                return Manager()
+
+        funcs = fsllm.collect_functions(Program(), max_funcs=50)
+        assert len(funcs) == 80
+        assert funcs[-1].getName() == "FUN_79"
+
 
 class TestSkipName:
-    def test_underscore(self):
-        assert fsllm._skip_name("_init") is True
-
-    def test_cold(self):
-        assert fsllm._skip_name("foo.cold") is True
+    @pytest.mark.parametrize("name", ["_init", "foo.cold", "foo.isra.0",
+                                      "foo.constprop.0", "foo.part.0"])
+    def test_no_symbol_class_is_implicitly_skipped(self, name):
+        assert fsllm._skip_name(name) is False
 
     def test_normal(self):
         assert fsllm._skip_name("bb_strtou") is False
@@ -532,6 +734,31 @@ class TestStripCodeFence:
 
     def test_no_fence(self):
         assert llm_mod._strip_code_fence('{"a":1}') == '{"a":1}'
+
+
+class TestParseSignatureData:
+    def test_parses_abi_attributes(self):
+        ret, params, attrs = llm_mod.parse_signature_data({
+            "return_type": "void",
+            "params": ["char *arg"],
+            "variadic": True,
+            "no_return": True,
+            "calling_convention": "sysv",
+        })
+        assert ret == "void"
+        assert params == ["char *arg"]
+        assert attrs == {"variadic": True, "no_return": True,
+                         "calling_convention": "sysv"}
+
+    def test_allows_zero_params(self):
+        ret, params, attrs = llm_mod.parse_signature_data({
+            "return_type": "void", "params": []})
+        assert ret == "void" and params == []
+        assert attrs["variadic"] is False
+
+    def test_rejects_variadic_without_fixed_params(self):
+        assert llm_mod.parse_signature_data({
+            "return_type": "void", "params": [], "variadic": True}) is None
 
 
 # --------------------------------------------------------------------------- #

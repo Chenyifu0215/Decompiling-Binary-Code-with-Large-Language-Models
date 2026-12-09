@@ -129,7 +129,6 @@ def test_sigfix_command_has_llm_workers_and_prescreen(tmp_path):
     w = _new_window()
     w.binary_paths = [binary]
     w.work_dir = str(work)
-    w.sigfix_spin.setValue(7)
     w.llm_workers_spin.setValue(6)
     w.decomp_workers_spin.setValue(3)
     w.prescreen_cb.setChecked(True)
@@ -140,7 +139,7 @@ def test_sigfix_command_has_llm_workers_and_prescreen(tmp_path):
 
     kind, cmd = captured[0]
     assert kind == "sigfix"
-    assert cmd[cmd.index("--max-functions") + 1] == "7"
+    assert "--max-functions" not in cmd
     assert cmd[cmd.index("--llm-workers") + 1] == "6"
     assert cmd[cmd.index("--decompiler-workers") + 1] == "3"
     assert "--prescreen" in cmd
@@ -155,7 +154,6 @@ def test_typefix_command_has_verify(tmp_path):
     w = _new_window()
     w.binary_paths = [binary]
     w.work_dir = str(work)
-    w.typefix_spin.setValue(9)
     w.llm_workers_spin.setValue(5)
     w.verify_cb.setChecked(True)
     captured = _capture_commands(w)
@@ -164,7 +162,7 @@ def test_typefix_command_has_verify(tmp_path):
 
     kind, cmd = captured[0]
     assert kind == "typefix"
-    assert cmd[cmd.index("--max-functions") + 1] == "9"
+    assert "--max-functions" not in cmd
     assert cmd[cmd.index("--llm-workers") + 1] == "5"
     assert cmd[cmd.index("--build-dir") + 1] == str(build)
     assert "--verify" in cmd
@@ -176,8 +174,6 @@ def test_repair_all_command_passes_pipeline_options(tmp_path):
     w = _new_window()
     w.binary_paths = [binary]
     w.work_dir = str(work)
-    w.sigfix_spin.setValue(7)
-    w.typefix_spin.setValue(9)
     w.llm_workers_spin.setValue(5)
     w.decomp_workers_spin.setValue(3)
     w.proposer_box.setCurrentText("llm")
@@ -188,8 +184,8 @@ def test_repair_all_command_passes_pipeline_options(tmp_path):
 
     kind, cmd = captured[0]
     assert kind == "repair_all"
-    assert cmd[cmd.index("--max-signatures") + 1] == "7"
-    assert cmd[cmd.index("--max-types") + 1] == "9"
+    assert "--max-signatures" not in cmd
+    assert "--max-types" not in cmd
     assert cmd[cmd.index("--llm-workers") + 1] == "5"
     assert cmd[cmd.index("--decompiler-workers") + 1] == "3"
     assert cmd[cmd.index("--proposer") + 1] == "llm"
@@ -277,8 +273,8 @@ def test_advanced_settings_are_passed_to_commands(tmp_path, monkeypatch):
     assert cmd[cmd.index("--sigs") + 1] == "sigs.json"
     assert cmd[cmd.index("--sig-dump") + 1:cmd.index("--sig-dump") + 3] == [
         "foo", "bar"]
-    assert cmd[cmd.index("--argcount-min-ratio") + 1] == "0.75"
-    assert cmd[cmd.index("--argcount-min-votes") + 1] == "3"
+    assert "--argcount-min-ratio" not in cmd
+    assert "--argcount-min-votes" not in cmd
     assert cmd[cmd.index("--static-rules-file") + 1] == "rules.json"
     assert cmd[cmd.index("--static-max-iter") + 1] == "4"
     assert cmd[cmd.index("--project-dir") + 1] == str(tmp_path)
@@ -288,13 +284,13 @@ def test_advanced_settings_are_passed_to_commands(tmp_path, monkeypatch):
     assert cmd[cmd.index("--model") + 1] == "model-a"
     assert cmd[cmd.index("--slow-model") + 1] == "model-b"
     assert cmd[cmd.index("--base-url") + 1] == "https://example.invalid"
-    assert cmd[cmd.index("--jt-max-cases") + 1] == "9"
+    assert "--jt-max-cases" not in cmd
     assert cmd[cmd.index("--jt-timeout") + 1] == "7"
     assert "--jt-dry-run" in cmd
 
     w.on_jumptables()
     kind, cmd = captured[-1]
-    assert cmd[cmd.index("--max-cases") + 1] == "9"
+    assert "--max-cases" not in cmd
     assert cmd[cmd.index("--min-cases") + 1] == "2"
     assert cmd[cmd.index("--timeout") + 1] == "7"
     assert cmd[cmd.index("--project-dir") + 1] == str(tmp_path)

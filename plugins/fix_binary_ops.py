@@ -18,6 +18,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import repair_metrics
+
 LOG = logging.getLogger("fix_binop")
 
 _ERR_RE = re.compile(
@@ -28,6 +30,21 @@ _ERR_RE = re.compile(
 _OPERAND = r"(?:\(\s*[A-Za-z_]\w*\s*\)\s*)?(?:[A-Za-z_]\w*|0x[0-9a-fA-F]+|\d+)"
 _OP_RE = re.compile(
     r"\b([A-Za-z_]\w*)(\s*(?:>>|<<|&|\||\^|\*|/|%|\+|-)\s*)(" + _OPERAND + r")")
+# 主规则要求左侧是简单标识符；Ghidra 常见左侧是整段表达式（以 `)` 结尾），
+# 右侧是简单变量（如 `... >> 3) - iVar2;`）。此时只给右侧加 cast。
+_TAIL_OP_RE = re.compile(r"\)(\s*(?:>>|<<|&|\||\^|\*|/|%|\+|-)\s*)([A-Za-z_]\w*)\s*;")
+
+
+def _rewrite_line(src):
+    new = src
+    # 反复替换直到稳定：`a + b + c` 这类链式表达式一次只能包住一对
+    for _ in range(5):
+        nxt = _OP_RE.sub(r"(unsigned long)\1\2(unsigned long)\3", new)
+        if nxt == new:
+            break
+        new = nxt
+    new = _TAIL_OP_RE.sub(r")\1(unsigned long)\2;", new)
+    return new
 
 
 def compile_output(build_dir):
@@ -43,6 +60,21 @@ def compile_output(build_dir):
     return (proc.stdout or "") + "\n" + (proc.stderr or "")
 
 
+def _stats_from_output(output, build_dir):
+    from orchestrator import parse_errors
+    errors = [error for error in parse_errors(output)
+              if error.get("kind") == "error"
+              and str(error.get("file", "")).endswith(".c")
+              and int(error.get("line", 0) or 0) > 0]
+    stats = {
+        "errors": len(errors),
+        "error_signatures": [repair_metrics.error_signature(error)
+                             for error in errors],
+    }
+    stats.update(repair_metrics.object_stats(build_dir))
+    return stats
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("build_dir")
@@ -54,6 +86,7 @@ def main():
 
     build_dir = Path(args.build_dir)
     out = compile_output(build_dir)
+    before_stats = _stats_from_output(out, build_dir)
 
     # 收集 (file, line)
     targets = {}
@@ -72,30 +105,39 @@ def main():
     # 对每个错误行，给位运算左操作数加 (unsigned long) cast
     changed_files = 0
     changed_lines = 0
+    backup = {}
     for fname, lines in targets.items():
-        p = build_dir / fname
-        if not p.exists():
+        path = build_dir / fname
+        if not path.exists():
             continue
-        text = p.read_text(encoding="utf-8", errors="replace")
+        text = path.read_text(encoding="utf-8", errors="replace")
         rows = text.splitlines()
         for ln in sorted(lines):
             if ln - 1 >= len(rows):
                 continue
             src = rows[ln - 1]
-            new = src
-            # 反复替换直到稳定：`a + b + c` 这类链式表达式一次只能包住一对
-            for _ in range(5):
-                nxt = _OP_RE.sub(r"(unsigned long)\1\2(unsigned long)\3", new)
-                if nxt == new:
-                    break
-                new = nxt
+            new = _rewrite_line(src)
             if new != src:
                 rows[ln - 1] = new
                 changed_lines += 1
         if rows != text.splitlines():
-            p.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            backup[str(path)] = text
+            path.write_text("\n".join(rows) + "\n", encoding="utf-8")
             changed_files += 1
     LOG.info("已改写 %d 行（%d 个文件）", changed_lines, changed_files)
+
+    if backup:
+        after_out = compile_output(build_dir)
+        after_stats = _stats_from_output(after_out, build_dir)
+        accepted, reason, details = repair_metrics.acceptance_decision(
+            before_stats, after_stats)
+        if not accepted:
+            for filename, content in backup.items():
+                Path(filename).write_text(content, encoding="utf-8")
+            LOG.error("位运算规则验证失败（%s），已回滚 %d 个文件",
+                      reason, len(backup))
+        else:
+            LOG.info("位运算规则验证通过（%s）", reason)
 
 
 if __name__ == "__main__":

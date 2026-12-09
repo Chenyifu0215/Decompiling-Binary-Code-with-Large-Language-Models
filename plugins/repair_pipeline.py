@@ -23,9 +23,10 @@ import os
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
-from orchestrator import compile_build
+from orchestrator import compile_build, compile_build_metrics
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PYTHON = sys.executable
@@ -46,6 +47,79 @@ def run_step(name, cmd):
     )
     print("[一键修复] %s exit=%d" % (name, proc.returncode), flush=True)
     return proc.returncode
+
+
+def _read_stage_status(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "unknown"
+    return str(data.get("status", "unknown"))
+
+
+def _signature_stage_safe_to_continue(journal_path, code):
+    status = _read_stage_status(journal_path)
+    if code == 0 and status in {"kept", "applied", "no-changes", "rolled_back"}:
+        return True, status
+    if status in {"rolled_back", "no-changes"}:
+        return True, status
+    return False, status
+
+
+def _type_stage_safe_to_continue(report_path, code):
+    status = _read_stage_status(report_path)
+    if code == 0 and status in {"kept", "no-changes", "rolled-back"}:
+        return True, status
+    if status in {"rolled-back", "no-changes"}:
+        return True, status
+    return False, status
+
+
+def _read_json(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _wave_should_continue(report, before_metrics, after_metrics):
+    if not report:
+        return False
+    if report.get("verification_status") in {"rolled-back", "partially-rolled-back"}:
+        return False
+    if int(report.get("pending") or 0) <= 0:
+        return False
+    if report.get("budget_exhausted"):
+        return False
+    before_errors = int(before_metrics.get("errors") or 0)
+    after_errors = int(after_metrics.get("errors") or 0)
+    before_missing = int(before_metrics.get("missing_object_count") or 0)
+    after_missing = int(after_metrics.get("missing_object_count") or 0)
+    before_compiled = int(before_metrics.get("compiled_object_count") or 0)
+    after_compiled = int(after_metrics.get("compiled_object_count") or 0)
+    return (after_errors < before_errors
+            or after_missing < before_missing
+            or after_compiled > before_compiled)
+
+
+def run_wave_stage(stage_name, command, report_path, build_dir,
+                   rebuild_command, max_waves=5):
+    """Run one repair wave, evaluate it, then expand while it is productive."""
+    _ok, _errors, before_metrics = compile_build_metrics(build_dir)
+    reports = []
+    for wave_no in range(1, max_waves + 1):
+        code = run_step("%s 波次 %d" % (stage_name, wave_no), command)
+        report = _read_json(report_path)
+        reports.append(report)
+        rebuild_code = run_step("%s 波次 %d 后重建" % (stage_name, wave_no),
+                                rebuild_command)
+        if rebuild_code != 0:
+            break
+        _ok, _errors, after_metrics = compile_build_metrics(build_dir)
+        if not _wave_should_continue(report, before_metrics, after_metrics):
+            break
+        before_metrics = after_metrics
+    return reports
 
 
 def helper_cmd(binary, decomp_dir, build_dir, map_path=None):
@@ -77,10 +151,10 @@ def resolve_ghidra_dir(explicit):
         return None
 
 
-def rule_steps(build_dir, binary, argcount_min_ratio=0.9,
-               argcount_min_votes=2, prototype_fix=True,
+def rule_steps(build_dir, binary, argcount_min_ratio=0.0,
+               argcount_min_votes=1, prototype_fix=True,
                dry_run=False, undeclared_log=None):
-    """规则修复链：冲突 -> 未声明 -> 原型 -> 参数数 -> 位运算。"""
+    """规则修复链：冲突 -> 未声明 -> 原型 -> 参数数 -> 常见类型 -> 位运算。"""
     steps = [
         ("规则修复：冲突", [
             PYTHON, SCRIPT_DIR / "fix_conflicts.py", str(build_dir),
@@ -93,7 +167,8 @@ def rule_steps(build_dir, binary, argcount_min_ratio=0.9,
     if dry_run:
         steps[0][1].append("--dry-run")
     if undeclared_log:
-        steps[1][1] += ["--log", str(Path(undeclared_log).resolve())]
+        name, cmd = steps[1]
+        steps[1] = (name, cmd + ["--log", str(Path(undeclared_log).resolve())])
     if prototype_fix:
         proto = [PYTHON, SCRIPT_DIR / "fix_prototypes.py", str(build_dir)]
         if dry_run:
@@ -101,11 +176,14 @@ def rule_steps(build_dir, binary, argcount_min_ratio=0.9,
         steps.append(("规则修复：原型", proto))
     argcount = [
         PYTHON, SCRIPT_DIR / "fix_argcount.py", str(build_dir),
-        "--min-ratio", str(argcount_min_ratio),
-        "--min-votes", str(argcount_min_votes),
     ]
     if dry_run:
         argcount.append("--dry-run")
+    type_rules = [
+        PYTHON, SCRIPT_DIR / "fix_type_rules.py", str(build_dir),
+    ]
+    if dry_run:
+        type_rules.append("--dry-run")
     binary_ops = [
         PYTHON, SCRIPT_DIR / "fix_binary_ops.py", str(build_dir),
     ]
@@ -113,6 +191,7 @@ def rule_steps(build_dir, binary, argcount_min_ratio=0.9,
         binary_ops.append("--dry-run")
     steps += [
         ("规则修复：参数数", argcount),
+        ("规则修复：常见类型", type_rules),
         ("规则修复：位运算", binary_ops),
     ]
     return steps
@@ -128,8 +207,24 @@ def main():
     ap.add_argument("--project-dir", default=None)
     ap.add_argument("--project-name", default=None)
     ap.add_argument("--proposer", choices=["fallback", "llm"], default="fallback")
-    ap.add_argument("--max-signatures", type=int, default=50)
-    ap.add_argument("--max-types", type=int, default=50)
+    ap.add_argument("--max-signatures", type=int, default=0,
+                    help="deprecated; accepted for compatibility and ignored")
+    ap.add_argument("--max-types", type=int, default=0,
+                    help="deprecated; accepted for compatibility and ignored")
+    ap.add_argument("--cost-saving", action="store_true",
+                    help="rules first, batched LLM requests and conservative budgets")
+    ap.add_argument("--signature-budget", type=int, default=0,
+                    help="deprecated; accepted for compatibility and ignored")
+    ap.add_argument("--type-budget", type=int, default=0,
+                    help="deprecated; accepted for compatibility and ignored")
+    ap.add_argument("--signature-wave-size", type=int, default=40)
+    ap.add_argument("--type-wave-size", type=int, default=40)
+    ap.add_argument("--abi-wave-size", type=int, default=40)
+    ap.add_argument("--state-file", default=None,
+                    help="shared persistent wave backlog/cache JSON")
+    ap.add_argument("--signature-batch-size", type=int, default=4)
+    ap.add_argument("--type-batch-size", type=int, default=4)
+    ap.add_argument("--request-budget", type=int, default=None)
     ap.add_argument("--llm-workers", type=int, default=4)
     ap.add_argument("--decompiler-workers", type=int, default=0)
     ap.add_argument("--functions", nargs="*", default=None)
@@ -140,8 +235,10 @@ def main():
     ap.add_argument("--model", default=None)
     ap.add_argument("--slow-model", default=None)
     ap.add_argument("--base-url", default=None)
-    ap.add_argument("--jt-max-functions", type=int, default=0)
-    ap.add_argument("--jt-max-cases", type=int, default=0)
+    ap.add_argument("--jt-max-functions", type=int, default=0,
+                    help="deprecated; accepted for compatibility and ignored")
+    ap.add_argument("--jt-max-cases", type=int, default=0,
+                    help="deprecated; accepted for compatibility and ignored")
     ap.add_argument("--jt-min-cases", type=int, default=0)
     ap.add_argument("--jt-timeout", type=int, default=0)
     ap.add_argument("--jt-dry-run", action="store_true")
@@ -153,19 +250,35 @@ def main():
     ap.add_argument("--skip-types", action="store_true")
     ap.add_argument("--skip-rules", action="store_true")
     ap.add_argument("--skip-static", action="store_true")
+    ap.add_argument("--skip-link-repair", action="store_true")
+    ap.add_argument("--skip-llm-link-repair", action="store_true")
+    ap.add_argument("--max-link-symbols", type=int, default=0,
+                    help="deprecated; accepted for compatibility and ignored")
     ap.add_argument("--skip-jumptables", action="store_true")
     ap.add_argument("--sigs", default=None,
                     help="手工签名 JSON（sigs.json）；给出时在 LLM 签名前回灌")
-    ap.add_argument("--argcount-min-ratio", type=float, default=0.9)
-    ap.add_argument("--argcount-min-votes", type=int, default=2)
+    ap.add_argument("--argcount-min-ratio", type=float, default=0.0,
+                    help="deprecated; accepted for compatibility and ignored")
+    ap.add_argument("--argcount-min-votes", type=int, default=1,
+                    help="deprecated; accepted for compatibility and ignored")
     ap.add_argument("--no-prototype-fix", action="store_true")
+    ap.add_argument("--no-proto-gate", action="store_true",
+                    help="do not fail the pipeline on remaining proto_check mismatches")
     ap.add_argument("--rule-dry-run", action="store_true")
     ap.add_argument("--undeclared-log", default=None)
     ap.add_argument("--static-max-iter", type=int, default=10)
+    ap.add_argument("--abi-workers", type=int, default=4,
+                    help="并发 ABI 调用点组请求数")
     ap.add_argument("--static-rules-file", default=None)
     ap.add_argument("--static-patches", default=None)
     ap.add_argument("--static-make-cmd", default=None)
     args = ap.parse_args()
+    if args.cost_saving:
+        args.signature_wave_size = args.signature_wave_size or 40
+        args.type_wave_size = args.type_wave_size or 40
+        args.abi_wave_size = args.abi_wave_size or 40
+        args.static_max_iter = min(args.static_max_iter, 5)
+        args.request_budget = args.request_budget or 60
 
     binary = Path(args.binary).resolve()
     decomp_dir = Path(args.decomp_dir).resolve()
@@ -173,6 +286,8 @@ def main():
         decomp_dir.parent / (binary.stem + "_build")
     )
     map_path = str(Path(args.map).resolve()) if args.map else None
+    state_path = Path(args.state_file) if args.state_file else (
+        build_dir / ".repair_wave" / "state.json")
     ghidra_dir = resolve_ghidra_dir(args.ghidra_dir)
     project_args = []
     if args.project_dir:
@@ -187,10 +302,6 @@ def main():
     if args.base_url:
         llm_args += ["--base-url", args.base_url]
     jt_args = []
-    if args.jt_max_functions:
-        jt_args += ["--max-functions", str(args.jt_max_functions)]
-    if args.jt_max_cases:
-        jt_args += ["--max-cases", str(args.jt_max_cases)]
     if args.jt_min_cases:
         jt_args += ["--min-cases", str(args.jt_min_cases)]
     if args.jt_timeout:
@@ -278,6 +389,15 @@ def main():
             PYTHON, SCRIPT_DIR / "fix_conflicts.py", str(build_dir),
         ])
 
+    if args.cost_saving and not args.skip_rules:
+        print("[一键修复] 省钱模式：先运行确定性规则链", flush=True)
+        for name, cmd in rule_steps(
+                build_dir, binary,
+                prototype_fix=not args.no_prototype_fix,
+                dry_run=args.rule_dry_run,
+                undeclared_log=args.undeclared_log):
+            run_step("省钱预规则：" + name, cmd)
+
     if args.sigs and not args.skip_signatures:
         sig_path = Path(args.sigs).resolve()
         if not sig_path.is_file():
@@ -304,15 +424,27 @@ def main():
                 return code
 
     if not args.skip_signatures and ghidra_dir:
+        journal_dir = build_dir / ".sig_txn" / (
+            "auto_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"))
+        journal_dir.mkdir(parents=True, exist_ok=True)
+        journal_path = journal_dir / "signature_journal.json"
         cmd = [
             PYTHON, SCRIPT_DIR / "fix_signatures_llm.py", str(binary),
             "--build-dir", str(build_dir),
             "-o", str(decomp_dir),
             "--max-functions", str(args.max_signatures),
+            "--wave-size", str(args.signature_wave_size),
+            "--state-file", str(state_path),
+            "--report", str(journal_dir / "signature_wave_report.json"),
+            "--batch-size", str(args.signature_batch_size),
             "--llm-workers", str(args.llm_workers),
             "--decompiler-workers", str(args.decompiler_workers),
             "--ghidra-dir", ghidra_dir,
+            "--verify",
+            "--rollback-journal", str(journal_path),
         ] + project_args + llm_args
+        if args.request_budget is not None:
+            cmd += ["--request-budget", str(args.request_budget)]
         if args.functions:
             cmd += ["--functions"] + args.functions
         if args.sig_no_sort:
@@ -323,14 +455,11 @@ def main():
             cmd.append("--prescreen")
         if args.no_reuse:
             cmd.append("--no-reuse")
-        code = run_step("签名修复", cmd)
-        if code != 0:
-            print("[一键修复] 签名修复未成功，继续类型/静态修复", flush=True)
-        code = run_step("签名后重建工程", helper_cmd(
-            str(binary), str(decomp_dir), str(build_dir), map_path
-        ))
-        if code != 0:
-            return code
+        run_wave_stage(
+            "签名修复", cmd, journal_dir / "signature_wave_report.json",
+            build_dir, helper_cmd(
+                str(binary), str(decomp_dir), str(build_dir), map_path),
+            max_waves=5)
     elif args.skip_signatures:
         print("[一键修复] 跳过签名修复", flush=True)
     else:
@@ -344,23 +473,31 @@ def main():
         print("[一键修复] 跳过原型校验", flush=True)
 
     if not args.skip_types and ghidra_dir:
+        type_report = build_dir / "type_repair_report.json"
         cmd = [
             PYTHON, SCRIPT_DIR / "fix_types_llm.py", str(binary),
             str(decomp_dir),
             "--build-dir", str(build_dir),
+            "--report", str(type_report),
             "--max-functions", str(args.max_types),
+            "--wave-size", str(args.type_wave_size),
+            "--state-file", str(state_path),
+            "--batch-size", str(args.type_batch_size),
             "--llm-workers", str(args.llm_workers),
             "--ghidra-dir", ghidra_dir,
         ] + project_args + llm_args
+        if args.request_budget is not None:
+            cmd += ["--request-budget", str(args.request_budget)]
         if args.type_no_analyze:
             cmd.append("--no-analyze")
         if not args.no_verify_types:
             cmd.append("--verify")
         if args.no_reuse:
             cmd.append("--no-reuse")
-        code = run_step("类型修复", cmd)
-        if code != 0:
-            print("[一键修复] 类型修复未成功，继续静态修复", flush=True)
+        run_wave_stage(
+            "类型修复", cmd, type_report, build_dir,
+            helper_cmd(str(binary), str(decomp_dir), str(build_dir), map_path),
+            max_waves=5)
     elif args.skip_types:
         print("[一键修复] 跳过类型修复", flush=True)
     else:
@@ -387,9 +524,17 @@ def main():
             "--proposer", args.proposer,
             "--no-prepare",
             "--max-iter", str(args.static_max_iter),
+            "--abi-workers", str(args.abi_workers),
+            "--state-file", str(state_path),
+            "--wave-size", str(args.abi_wave_size),
         ]
+        if args.request_budget is not None:
+            cmd += ["--request-budget", str(args.request_budget)]
         if map_path:
             cmd += ["--map", map_path]
+        if ghidra_dir:
+            cmd += ["--ghidra-dir", ghidra_dir]
+        cmd += project_args
         if args.model:
             cmd += ["--model", args.model]
         if args.base_url:
@@ -406,13 +551,55 @@ def main():
     else:
         print("[一键修复] 跳过静态修复", flush=True)
 
+    if not args.skip_link_repair:
+        link_repair_cmd = [
+            PYTHON, SCRIPT_DIR / "link_repair.py", str(binary), str(build_dir),
+            "--decomp-dir", str(decomp_dir),
+            "--report", str(build_dir / "link_repair.json"),
+        ]
+        if ghidra_dir:
+            link_repair_cmd += ["--ghidra-dir", ghidra_dir]
+        link_repair_cmd += project_args
+        run_step("严格链接期数据恢复", link_repair_cmd)
+    else:
+        print("[一键修复] 跳过严格链接期数据恢复", flush=True)
+
+    if not args.skip_llm_link_repair:
+        link_llm_cmd = [
+            PYTHON, SCRIPT_DIR / "fix_link_llm.py", str(binary), str(build_dir),
+            "--decomp-dir", str(decomp_dir),
+            "--report", str(build_dir / "link_llm_report.json"),
+            "--max-symbols", str(args.max_link_symbols),
+        ]
+        if args.model:
+            link_llm_cmd += ["--model", args.model]
+        if args.base_url:
+            link_llm_cmd += ["--base-url", args.base_url]
+        if ghidra_dir:
+            link_llm_cmd += ["--ghidra-dir", ghidra_dir]
+        link_llm_cmd += project_args
+        run_step("LLM 链接期修复", link_llm_cmd)
+    else:
+        print("[一键修复] 跳过 LLM 链接期修复", flush=True)
+
     ok, errors = compile_build(str(build_dir))
     print("[一键修复] 最终编译: %s" % ("OK" if ok else "FAIL"), flush=True)
     if not ok:
         for e in errors:
             if e.get("kind") == "error":
                 print("  %(file)s:%(line)s: %(message)s" % e, flush=True)
-    return 0 if ok else 1
+
+    proto_ok = True
+    if not args.no_proto_gate:
+        proto_report = build_dir / "proto_check_final.json"
+        proto_code = run_step("最终原型门禁", [
+            PYTHON, SCRIPT_DIR / "proto_check.py", str(build_dir),
+            "--report", str(proto_report),
+        ])
+        proto_ok = proto_code == 0
+        if not proto_ok:
+            print("[一键修复] 原型门禁失败：仍有调用点/原型不一致", flush=True)
+    return 0 if ok and proto_ok else 1
 
 
 if __name__ == "__main__":

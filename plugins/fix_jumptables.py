@@ -103,10 +103,13 @@ def find_switch_addresses(text):
     return out
 
 
-def recover_cases(words, base, is_exec, mode="rel32", max_cases=4096):
-    """按表项恢复目标地址；遇到第一个不可执行目标即认为表结束。"""
+def recover_cases(words, base, is_exec, mode="rel32", max_cases=0):
+    """Recover every table entry until the first non-executable target.
+
+    ``max_cases`` is deprecated and ignored.
+    """
     cases = []
-    for w in words[:max_cases]:
+    for w in words:
         if mode == "rel32":
             target = (base + w) & _ADDR_MASK64
         elif mode == "abs32":
@@ -220,7 +223,7 @@ def _read_words(mem, base_addr, entry_size, count):
     return words
 
 
-def recover_table(program, switch_addr, max_cases=4096, min_cases=2):
+def recover_table(program, switch_addr, max_cases=0, min_cases=2):
     """从指令流恢复 (table_addr, count, cases, mode)；失败抛 ValueError(原因)。"""
     listing = program.getListing()
     mem = program.getMemory()
@@ -248,8 +251,6 @@ def recover_table(program, switch_addr, max_cases=4096, min_cases=2):
         raise ValueError("no-bound")
     if count < min_cases:
         raise ValueError("bound-too-small (%d)" % count)
-    if count > max_cases:
-        raise ValueError("bound-too-large (%d)" % count)
 
     table_addr = _address(space, table)
 
@@ -357,9 +358,9 @@ def main():
     ap.add_argument("--no-reuse", action="store_true",
                     help="强制重新导入分析（默认复用同 MD5 的已分析项目）")
     ap.add_argument("--max-functions", type=int, default=0,
-                    help="最多处理多少个候选函数（0=全部）")
-    ap.add_argument("--max-cases", type=int, default=4096,
-                    help="单张表最多多少项（默认 4096）")
+                    help="deprecated; accepted for compatibility and ignored")
+    ap.add_argument("--max-cases", type=int, default=0,
+                    help="deprecated; accepted for compatibility and ignored")
     ap.add_argument("--min-cases", type=int, default=2,
                     help="少于该值不认为是跳转表（默认 2）")
     ap.add_argument("--timeout", type=int, default=180,
@@ -447,8 +448,6 @@ def main():
                    + text.count("truncation of jumptable"))
         for sw in switches:
             candidates += 1
-            if args.max_functions and candidates > args.max_functions:
-                return
             rec = {"file": path.name, "function": name, "switch": "0x%x" % sw}
             switch_addr = _address(space, sw)
             if switch_addr is None:

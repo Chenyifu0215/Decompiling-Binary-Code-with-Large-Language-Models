@@ -35,6 +35,12 @@ def test_find_switch_addresses_none():
     assert fj.find_switch_addresses("int f(void) { return 0; }") == []
 
 
+def test_recover_cases_ignores_legacy_case_limit():
+    words = list(range(5000))
+    cases = fj.recover_cases(words, 0, lambda _a: True, "rel32", max_cases=4096)
+    assert cases == words
+
+
 def test_recover_cases_rel32_stops_at_bad_target():
     # base=0x1000；第 0 项指向 0x1010，第 1 项指向 0x1020，第 2 项越界
     words = [0x10, 0x20, 0x7FFFFFFF, 0x30]

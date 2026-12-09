@@ -95,15 +95,23 @@ DEFAULT_SETTINGS = {
     "sig_no_sort": False,
     "sig_no_analyze": False,
     "sig_verify": True,
+    "sig_wave_size": 40,
+    "sig_batch_size": 4,
     "type_no_analyze": False,
+    "type_wave_size": 40,
+    "type_batch_size": 4,
     "type_extra": "",
     "static_rules_file": "",
     "static_patches": "",
     "static_make_cmd": "",
     "static_max_iter": 10,
+    "abi_wave_size": 40,
+    "request_budget": 0,
+    "repair_state_file": "",
+    "cost_saving": False,
     "static_extra": "",
-    "argcount_min_votes": 2,
-    "argcount_min_ratio": 0.9,
+    "argcount_min_votes": 1,
+    "argcount_min_ratio": 0.0,
     "prototype_fix": True,
     "rule_dry_run": False,
     "undeclared_log": "",
@@ -278,10 +286,12 @@ class AdvancedDialog(QDialog):
     def _tab_signature(self):
         page, form = self._page()
         self._line(form, "sig_functions", "只修复这些函数",
-                   "空格分隔；留空按排序/上限处理")
+                   "空格分隔；留空处理全部候选函数")
         self._check(form, "sig_no_sort", "不按调用频率排序")
         self._check(form, "sig_no_analyze", "跳过 Ghidra 自动分析")
         self._check(form, "sig_verify", "修复后编译验证")
+        self._spin(form, "sig_wave_size", "签名波次候选数", 1, 100000)
+        self._spin(form, "sig_batch_size", "签名每请求函数数", 1, 64)
         self._text(form, "sig_extra", "额外参数",
                    "例如 --model deepseek-chat --slow-model ...")
         return page
@@ -289,6 +299,8 @@ class AdvancedDialog(QDialog):
     def _tab_type(self):
         page, form = self._page()
         self._check(form, "type_no_analyze", "跳过 Ghidra 自动分析")
+        self._spin(form, "type_wave_size", "类型波次文件数", 1, 100000)
+        self._spin(form, "type_batch_size", "类型每请求文件数", 1, 64)
         self._text(form, "type_extra", "额外参数",
                    "例如 --model deepseek-chat")
         return page
@@ -301,6 +313,10 @@ class AdvancedDialog(QDialog):
         self._line(form, "static_make_cmd", "自定义 make 命令",
                    "例如 make -C build -k -j4")
         self._spin(form, "static_max_iter", "最大迭代次数", 1, 100000)
+        self._spin(form, "abi_wave_size", "ABI 波次根因组数", 1, 100000)
+        self._spin(form, "request_budget", "LLM 请求软预算（0=不限）", 0, 100000)
+        self._line(form, "repair_state_file", "波次状态文件",
+                   "留空使用 <build>/.repair_wave/state.json")
         self._text(form, "static_extra", "额外参数",
                    "例如 --model deepseek-v4-pro --patches ...")
         return page
@@ -308,14 +324,13 @@ class AdvancedDialog(QDialog):
     def _tab_rules(self):
         page, form = self._page()
         form.addRow(QLabel("<b>规则链</b>"))
-        self._spin(form, "argcount_min_votes", "参数修复最少票数", 1, 1000)
-        self._dspin(form, "argcount_min_ratio", "参数修复支持率阈值")
         self._check(form, "prototype_fix", "修复非法原型（如 int struct X）")
         self._line(form, "undeclared_log", "未声明符号日志",
                    "留空自动查找 build 日志")
         self._check(form, "rule_dry_run", "规则链 dry-run（只报告不修改）")
 
         form.addRow(QLabel("<b>一键修复</b>"))
+        self._check(form, "cost_saving", "省钱模式（规则优先、波次扩展、软预算）")
         self._line(form, "pipe_sigs", "手工签名 JSON", "sigs.json")
         self._line(form, "pipe_sig_dump", "手工签名后 dump 函数",
                    "空格分隔；留空不 dump")
@@ -332,8 +347,6 @@ class AdvancedDialog(QDialog):
 
     def _tab_jumptables(self):
         page, form = self._page()
-        self._spin(form, "jt_max_functions", "最多处理函数（0=全部）")
-        self._spin(form, "jt_max_cases", "最大 case 数（0=默认）")
         self._spin(form, "jt_min_cases", "最小 case 数（0=默认）")
         self._spin(form, "jt_timeout", "单函数超时（秒，0=默认）")
         self._line(form, "jt_report", "报告 JSON 路径", "留空自动临时文件")
@@ -658,11 +671,6 @@ class MainWindow(QMainWindow):
         self.proposer_box = QComboBox()
         self.proposer_box.addItems(["fallback", "llm"])
         self.proposer_box.setToolTip("静态修复的补丁生成器")
-        self.sigfix_spin = QSpinBox()
-        self.sigfix_spin.setRange(1, 100000)
-        self.sigfix_spin.setValue(50)
-        self.sigfix_spin.setToolTip("签名修复最多处理的函数数")
-
         self.file_workers_spin = QSpinBox()
         self.file_workers_spin.setRange(0, 32)
         self.file_workers_spin.setValue(0)
@@ -680,16 +688,12 @@ class MainWindow(QMainWindow):
         self.llm_workers_spin.setRange(1, 16)
         self.llm_workers_spin.setValue(4)
         self.llm_workers_spin.setToolTip("LLM 修复的并发请求数")
-        self.typefix_spin = QSpinBox()
-        self.typefix_spin.setRange(1, 100000)
-        self.typefix_spin.setValue(50)
-        self.typefix_spin.setToolTip("类型修复最多处理的函数数")
         self.reuse_cb = QCheckBox("复用已分析")
         self.reuse_cb.setChecked(True)
         self.reuse_cb.setToolTip("复用同 MD5 的已分析 Ghidra 项目，跳过重复分析")
         self.prescreen_cb = QCheckBox("签名预筛")
         self.prescreen_cb.setChecked(True)
-        self.prescreen_cb.setToolTip("只对编译报 too few/many 的函数做签名修复")
+        self.prescreen_cb.setToolTip("只对编译报签名/ABI 相关错误的函数做签名修复")
         self.verify_cb = QCheckBox("类型修复编译验证")
         self.verify_cb.setChecked(True)
         self.verify_cb.setToolTip("类型修复后用 make -k 验证，错误增加则回退")
@@ -716,8 +720,6 @@ class MainWindow(QMainWindow):
             btn_row.addWidget(b)
         btn_row.addWidget(QLabel(" proposer:"))
         btn_row.addWidget(self.proposer_box)
-        btn_row.addWidget(QLabel(" 签名修复上限:"))
-        btn_row.addWidget(self.sigfix_spin)
         btn_row.addStretch(1)
         iv.addLayout(btn_row)
 
@@ -728,8 +730,6 @@ class MainWindow(QMainWindow):
         opt_row.addWidget(self.decomp_workers_spin)
         opt_row.addWidget(QLabel("LLM 并行:"))
         opt_row.addWidget(self.llm_workers_spin)
-        opt_row.addWidget(QLabel("类型修复上限:"))
-        opt_row.addWidget(self.typefix_spin)
         opt_row.addWidget(self.reuse_cb)
         opt_row.addWidget(self.prescreen_cb)
         opt_row.addWidget(self.verify_cb)
@@ -1233,9 +1233,9 @@ class MainWindow(QMainWindow):
                   self.btn_map, self.btn_load_testset, self.btn_settings):
             b.setEnabled(not busy)
         for w in (self.file_workers_spin, self.decomp_workers_spin,
-                  self.llm_workers_spin, self.typefix_spin, self.reuse_cb,
+                  self.llm_workers_spin, self.reuse_cb,
                   self.prescreen_cb, self.verify_cb, self.proposer_box,
-                  self.sigfix_spin, self.testset_box):
+                  self.testset_box):
             w.setEnabled(not busy)
         self.btn_cancel.setEnabled(busy)
 
@@ -1351,16 +1351,17 @@ class MainWindow(QMainWindow):
             str(self.binary_paths[0]), self.decomp_dir,
             "--build-dir", self.build_dir,
             "--proposer", self.proposer_box.currentText(),
-            "--max-signatures", str(self.sigfix_spin.value()),
-            "--max-types", str(self.typefix_spin.value()),
             "--llm-workers", str(self.llm_workers_spin.value()),
             "--decompiler-workers", str(self.decomp_workers_spin.value()),
-            "--argcount-min-votes", str(self.settings.get(
-                "argcount_min_votes", 2)),
-            "--argcount-min-ratio", str(self.settings.get(
-                "argcount_min_ratio", 0.9)),
             "--static-max-iter", str(self.settings.get("static_max_iter", 10)),
+            "--signature-wave-size", str(self.settings.get("sig_wave_size", 40)),
+            "--type-wave-size", str(self.settings.get("type_wave_size", 40)),
+            "--abi-wave-size", str(self.settings.get("abi_wave_size", 40)),
         ]
+        self._opt(cmd, "repair_state_file", "--state-file")
+        if int(self.settings.get("request_budget") or 0) > 0:
+            cmd += ["--request-budget", str(self.settings["request_budget"])]
+        self._flag(cmd, "cost_saving", "--cost-saving")
         if self.map_path:
             cmd += ["--map", self.map_path]
         if self.ghidra_dir:
@@ -1383,8 +1384,6 @@ class MainWindow(QMainWindow):
         self._opt(cmd, "static_patches", "--static-patches")
         self._opt(cmd, "static_make_cmd", "--static-make-cmd")
         self._opt(cmd, "undeclared_log", "--undeclared-log")
-        self._opt(cmd, "jt_max_functions", "--jt-max-functions")
-        self._opt(cmd, "jt_max_cases", "--jt-max-cases")
         self._opt(cmd, "jt_min_cases", "--jt-min-cases")
         self._opt(cmd, "jt_timeout", "--jt-timeout")
         self._opt(cmd, "jt_report", "--jt-report")
@@ -1414,7 +1413,11 @@ class MainWindow(QMainWindow):
             str(self.binary_paths[0]), self.decomp_dir, "-o", self.build_dir,
             "--proposer", self.proposer_box.currentText(),
             "--max-iter", str(self.settings.get("static_max_iter", 10)),
+            "--wave-size", str(self.settings.get("abi_wave_size", 40)),
         ]
+        self._opt(cmd, "repair_state_file", "--state-file")
+        if int(self.settings.get("request_budget") or 0) > 0:
+            cmd += ["--request-budget", str(self.settings["request_budget"])]
         if self.map_path:
             cmd += ["--map", self.map_path]
         self._opt(cmd, "static_rules_file", "--rules-file")
@@ -1468,10 +1471,6 @@ class MainWindow(QMainWindow):
             "--build-dir", self.build_dir,
             "--skip-signatures", "--skip-types", "--skip-static",
             "--skip-jumptables",
-            "--argcount-min-votes", str(self.settings.get(
-                "argcount_min_votes", 2)),
-            "--argcount-min-ratio", str(self.settings.get(
-                "argcount_min_ratio", 0.9)),
         ]
         if self.map_path:
             cmd += ["--map", self.map_path]
@@ -1497,8 +1496,6 @@ class MainWindow(QMainWindow):
         ]
         if not self.reuse_cb.isChecked():
             cmd.append("--no-reuse")
-        self._opt(cmd, "jt_max_functions", "--max-functions")
-        self._opt(cmd, "jt_max_cases", "--max-cases")
         self._opt(cmd, "jt_min_cases", "--min-cases")
         self._opt(cmd, "jt_timeout", "--timeout")
         self._opt(cmd, "jt_report", "--report")
@@ -1514,11 +1511,15 @@ class MainWindow(QMainWindow):
         cmd = [
             sys.executable, str(SCRIPT_DIR / "fix_signatures_llm.py"),
             str(self.binary_paths[0]),
-            "--max-functions", str(self.sigfix_spin.value()),
             "--llm-workers", str(self.llm_workers_spin.value()),
             "--decompiler-workers", str(self.decomp_workers_spin.value()),
+            "--wave-size", str(self.settings.get("sig_wave_size", 40)),
+            "--batch-size", str(self.settings.get("sig_batch_size", 4)),
             "-o", self.decomp_dir,
         ]
+        self._opt(cmd, "repair_state_file", "--state-file")
+        if int(self.settings.get("request_budget") or 0) > 0:
+            cmd += ["--request-budget", str(self.settings["request_budget"])]
         functions = str(self.settings.get("sig_functions") or "").split()
         if functions:
             cmd += ["--functions"] + functions
@@ -1554,9 +1555,13 @@ class MainWindow(QMainWindow):
             sys.executable, str(SCRIPT_DIR / "fix_types_llm.py"),
             str(self.binary_paths[0]), self.decomp_dir,
             "--build-dir", self.build_dir,
-            "--max-functions", str(self.typefix_spin.value()),
             "--llm-workers", str(self.llm_workers_spin.value()),
+            "--wave-size", str(self.settings.get("type_wave_size", 40)),
+            "--batch-size", str(self.settings.get("type_batch_size", 4)),
         ]
+        self._opt(cmd, "repair_state_file", "--state-file")
+        if int(self.settings.get("request_budget") or 0) > 0:
+            cmd += ["--request-budget", str(self.settings["request_budget"])]
         if self.verify_cb.isChecked():
             cmd += ["--verify"]
         self._flag(cmd, "type_no_analyze", "--no-analyze")

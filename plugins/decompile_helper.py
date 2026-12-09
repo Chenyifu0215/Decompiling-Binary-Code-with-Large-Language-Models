@@ -149,6 +149,16 @@ typedef unsigned long long undefined5;
 typedef unsigned long long undefined6;
 typedef unsigned long long undefined7;
 typedef unsigned long long undefined8;
+/* Ghidra 对 >8 字节的向量值会生成 undefined9..undefined16；标量近似为
+   最大整数类型，保证指针解引用/赋值可编译（精度本来就已丢失）。 */
+typedef unsigned long long undefined9;
+typedef unsigned long long undefined10;
+typedef unsigned long long undefined11;
+typedef unsigned long long undefined12;
+typedef unsigned long long undefined13;
+typedef unsigned long long undefined14;
+typedef unsigned long long undefined15;
+typedef unsigned long long undefined16;
 
 typedef signed char        sbyte;
 typedef unsigned char      byte;
@@ -171,6 +181,13 @@ typedef unsigned long long uint6;
 typedef long long          int7;
 
 typedef undefined8 code();
+
+/* Ghidra's 16-byte integer type, emitted by the patched decompiler for
+   SUB168/ZEXT816 vector arithmetic.  The strict build uses GCC, which
+   provides a native unsigned 128-bit integer. */
+#if defined(__SIZEOF_INT128__)
+typedef unsigned __int128 uint16;
+#endif
 
 /* Ghidra 会直接引用 C 库类型名（如 pthread_key_create 的析构函数类型） */
 typedef void __destr_function(void *);
@@ -268,7 +285,7 @@ typedef union {
 #define sa_sigaction __sigaction_handler.sa_sigaction
 
 #ifndef ZEXT816
-#define ZEXT816(x) ((unsigned long long)(x) << 0x40)
+#define ZEXT816(x) ((uint16)(x))
 #endif
 
 /* Ghidra 伪代码拼接运算：CONCATxy(a,b) = a(x 字节) 在前、b(y 字节) 在后，
@@ -284,6 +301,15 @@ typedef union {
 #endif
 #ifndef CONCAT14
 #define CONCAT14(a,b) ((unsigned long long)(((unsigned long long)(a) << 32) | (unsigned int)(b)))
+#endif
+#ifndef CONCAT15
+#define CONCAT15(a,b) ((unsigned long long)(((unsigned long long)(a) << 40) | (unsigned long long)(b)))
+#endif
+#ifndef CONCAT16
+#define CONCAT16(a,b) ((unsigned long long)(((unsigned long long)(a) << 48) | (unsigned long long)(b)))
+#endif
+#ifndef CONCAT17
+#define CONCAT17(a,b) ((unsigned long long)(((unsigned long long)(a) << 56) | (unsigned long long)(b)))
 #endif
 #ifndef CONCAT21
 #define CONCAT21(a,b) ((unsigned int)(((unsigned int)(a) << 8) | (unsigned char)(b)))
@@ -605,6 +631,26 @@ def _repair_aggregate_casts(text):
     return pat.sub(repl, text)
 
 
+# C 不允许把整数直接 cast 成 struct/union（`(_union_27)0x0`），而 Ghidra
+# 引用的 `_union_N` 往往只是系统结构体里的匿名 union 字段类型，没有独立
+# 声明。赋值场景改写成 memset 最稳；其余零值 cast 用复合字面量。
+_AGG_ZERO_ASSIGN_RE = re.compile(
+    r"(?m)^([ \t]*)([A-Za-z_]\w*(?:\s*(?:\.|->)\s*[A-Za-z_]\w*)*)\s*=\s*"
+    r"\(\s*(?:(?:struct|union)\s+\w+|_union_\d+|_struct_\d+)\s*\)\s*"
+    r"(?:0[xX]0+|\b0\b)\s*;")
+_AGG_ZERO_CAST_RE = re.compile(
+    r"\(\s*((?:struct|union)\s+\w+|_union_\d+|_struct_\d+)\s*\)\s*"
+    r"(?:0[xX]0+|\b0\b)")
+
+
+def _repair_aggregate_zero_casts(text):
+    def repl(m):
+        indent, lhs = m.group(1), m.group(2)
+        return "%smemset(&%s, 0, sizeof(%s));" % (indent, lhs, lhs)
+    text = _AGG_ZERO_ASSIGN_RE.sub(repl, text)
+    return _AGG_ZERO_CAST_RE.sub(r"(\1){0}", text)
+
+
 # Ghidra 类型库里的匿名函数类型 `_func_5014`：C 里没有对应 typedef，
 # 统一映射成模板里的函数类型 `code`（`_func_NNNN *` → `code *`）。
 _ANON_FUNC_TYPE_RE = re.compile(r"\b_func_\d+\b")
@@ -799,9 +845,17 @@ _CALL_RET = re.compile(
 )
 
 
-def _return_last_call(text):
-    return _CALL_RET.sub(
-        lambda m: "%sreturn %s;" % (m.group(1), m.group(2)), text, count=1)
+def _return_last_call(text, void_names=None):
+    def repl(m):
+        callee = m.group(2)
+        mm = re.match(r"([A-Za-z_]\w*)\s*\(", callee)
+        # 被调函数返回 void 时不能把它的调用变成 return（`void value not
+        # ignored`）；保留原来的「调用 + return;」。
+        if void_names and mm and mm.group(1) in void_names:
+            return m.group(0)
+        return "%sreturn %s;" % (m.group(1), m.group(2))
+
+    return _CALL_RET.sub(repl, text, count=1)
 
 
 # Struct tags whose bare name collides with a POSIX function or global
@@ -892,9 +946,9 @@ _ARRAY_ASSIGN_RE = re.compile(r"^(\s*)([A-Za-z_]\w*)\s*=\s*([^=][^;]*);\s*$",
 
 _CODE_PTR_DECL_RE = re.compile(r"(?m)^([ \t]*)code(\s*\*\s*)([A-Za-z_]\w*)\s*;")
 _ARRAY_LVALUE_RE = re.compile(
-    r"\*\(\s*char\s*\(\s*\*\s*\)\s*\[\s*[1-8]\s*\]\s*\)")
+    r"\*\(\s*char\s*\(\s*\*\s*\)\s*\[\s*\d+\s*\]\s*\)")
 _ARRAY_CAST_RE = re.compile(
-    r"\(\s*(?:char|undefined1)\s*\[\s*([1-8])\s*\]\s*\)\s*")
+    r"\(\s*(?:char|undefined1)\s*\[\s*\d+\s*\]\s*\)\s*")
 
 
 def _repair_funcptr_arrays(text):
@@ -945,6 +999,11 @@ def _repair_global_names(text, global_names):
     for name in sorted(set(re.findall(r"\b_([A-Za-z_][A-Za-z0-9_]*)\b", text))):
         if name in global_names:
             text = re.sub(r"\b_%s\b" % re.escape(name), name, text)
+    # Ghidra 偶尔给符号加两个下划线（如 __DT_INIT_ARRAY -> DT_INIT_ARRAY）；
+    # 只有去掉前缀后的名字确实在全局符号表里才改写。
+    for name in sorted(set(re.findall(r"\b_{2,}([A-Za-z]\w*)\b", text))):
+        if name in global_names:
+            text = re.sub(r"\b_{2,}%s\b" % re.escape(name), name, text)
     return text
 
 
@@ -954,12 +1013,13 @@ LIBC_GLOBALS = {
     "stdin", "stdout", "stderr", "optarg", "optind", "opterr", "optopt",
     "environ", "__environ", "timezone", "tzname", "daylight",
     "program_invocation_name", "program_invocation_short_name",
+    "in6addr_any", "in6addr_loopback", "in6addr_none",
     "h_errno", "getdate_err",
 }
 
 
 def repair_source_file(src_path, dst_path, value_used=None, global_names=None,
-                       dup_names=None, global_arrays=None):
+                       dup_names=None, global_arrays=None, void_names=None):
     if value_used is None:
         value_used = find_value_used_voids(src_path.parent)
     text = src_path.read_text(encoding="utf-8", errors="replace")
@@ -974,6 +1034,7 @@ def repair_source_file(src_path, dst_path, value_used=None, global_names=None,
     text = _repair_struct_decls(text)
     text = _repair_conflicting_struct_decls(text)
     text = _repair_aggregate_casts(text)
+    text = _repair_aggregate_zero_casts(text)
     text = _repair_type_aliases(text)
     text = _widen_pointer_locals(text)
     text = _repair_funcptr_arrays(text)
@@ -1012,7 +1073,7 @@ def repair_source_file(src_path, dst_path, value_used=None, global_names=None,
 
     result = "\n".join(lines) + "\n"
     if name in value_used:
-        result = _return_last_call(result)
+        result = _return_last_call(result, void_names)
     # 内容不变时不重写，保留旧 mtime，使 make 增量编译只编译真正变化的文件
     if dst_path.exists():
         try:
@@ -1081,6 +1142,10 @@ SHF_ALLOC = 0x2
 ET_REL = 1
 ET_EXEC = 2
 ET_DYN = 3
+PT_INTERP = 3
+DT_NEEDED = 1
+DT_STRTAB = 5
+DT_STRSZ = 10
 STT_OBJECT = 1
 STT_FUNC = 2
 
@@ -1146,6 +1211,8 @@ def parse_elf(path):
 
     # Program headers (executables / shared objects)
     segments = []
+    dynamic_segment = None
+    interp_segment = None
     if e_type in (ET_EXEC, ET_DYN):
         phsize = 56 if is64 else 32
         for i in range(phnum):
@@ -1159,6 +1226,29 @@ def parse_elf(path):
                 p_offset, p_vaddr, p_filesz = u32(off + 4), u32(off + 8), u32(off + 16)
             if p_type == 1:
                 segments.append((p_vaddr, p_offset, p_filesz))
+            elif p_type == 2:
+                dynamic_segment = (p_vaddr, p_offset, p_filesz)
+            elif p_type == PT_INTERP:
+                interp_segment = (p_offset, p_filesz)
+
+    dynamic = {}
+    needed_offsets = []
+    if dynamic_segment is not None:
+        _dyn_vaddr, dyn_offset, dyn_size = dynamic_segment
+        dyn_entsize = 16 if is64 else 8
+        for dyn_pos in range(dyn_offset, dyn_offset + dyn_size, dyn_entsize):
+            if dyn_pos + dyn_entsize > len(data):
+                break
+            if is64:
+                tag, value = struct.unpack_from(end + "qQ", data, dyn_pos)
+            else:
+                tag, value = struct.unpack_from(end + "iI", data, dyn_pos)
+            if tag == 0:
+                break
+            tag = int(tag)
+            dynamic[tag] = int(value)
+            if tag == DT_NEEDED:
+                needed_offsets.append(int(value))
 
     # Relocatable objects have no program headers; Ghidra lays allocatable
     # sections out in order, aligned to their sh_addralign, from image base.
@@ -1188,6 +1278,37 @@ def parse_elf(path):
                         return None
                     return offset + (va - gva)
         return None
+
+    def va_to_section(va):
+        for sec in secs:
+            if not (sec["flags"] & SHF_ALLOC):
+                continue
+            if sec["addr"] <= va < sec["addr"] + sec["size"]:
+                return sec
+        return None
+
+    interp = ""
+    if interp_segment is not None:
+        interp_offset, interp_size = interp_segment
+        interp = data[interp_offset:interp_offset + interp_size].split(b"\0", 1)[0].decode(
+            "utf-8", "replace")
+
+    needed_libs = []
+    strtab_offset = va_to_offset(int(dynamic.get(DT_STRTAB, 0)))
+    strtab_size = int(dynamic.get(DT_STRSZ, 0))
+    if strtab_offset is not None:
+        for name_offset in needed_offsets:
+            start = strtab_offset + name_offset
+            if start < 0 or start >= len(data):
+                continue
+            name_end = data.find(b"\0", start)
+            if name_end < 0 or (strtab_size and name_end > strtab_offset + strtab_size):
+                continue
+            name = data[start:name_end].decode("utf-8", "replace")
+            if name and name not in needed_libs:
+                needed_libs.append(name)
+    link_kind = "dynamic" if interp or needed_libs else "static"
+    pie = e_type == ET_DYN and bool(interp)
 
     # Symbol table
     symtab = next((s for s in secs if s["type"] == SHT_SYMTAB), None)
@@ -1226,6 +1347,10 @@ def parse_elf(path):
     # 动态导入符号（libc 等）：动态链接时其声明由系统头提供，
     # decompile_helper 不应再生成 prototype/定义（否则与系统头 conflicting）。
     imported = set()
+    imported_functions = set()
+    imported_objects = set()
+    copy_relocations = set()
+    dynsym_names = []
     dynsym = next((s for s in secs if s["type"] == SHT_DYNSYM), None)
     if dynsym is not None and dynsym["link"] < len(secs):
         dstr = secs[dynsym["link"]]
@@ -1238,16 +1363,55 @@ def parse_elf(path):
             if o + entsize > len(data):
                 break
             st_name = u32(o)
+            st_info = data[o + 4] if is64 else data[o + 12]
             st_shndx = u16(o + 6) if is64 else u16(o + 14)
-            if st_shndx != 0:  # 只取 UND（导入）
-                continue
             nul = data.find(b"\x00", str_base + st_name)
             name = data[str_base + st_name:nul].decode("utf-8", "replace")
+            dynsym_names.append(name)
+            if st_shndx != 0:  # 只取 UND（导入）
+                continue
             if name:
                 imported.add(name)
+                symbol_type = st_info & 0xF
+                if symbol_type == STT_FUNC:
+                    imported_functions.add(name)
+                elif symbol_type == STT_OBJECT:
+                    imported_objects.add(name)
+
+    if dynsym is not None:
+        dynsym_index = next(
+            (index for index, section in enumerate(secs) if section is dynsym),
+            None)
+        copy_type = {0x3E: 5, 0x03: 5, 0xB7: 1024}.get(e_machine)
+        if dynsym_index is not None and copy_type is not None:
+            for section in secs:
+                if section["type"] not in (SHT_RELA, SHT_REL):
+                    continue
+                if section["link"] != dynsym_index:
+                    continue
+                is_rela = section["type"] == SHT_RELA
+                entsize = (24 if is64 else 12) if is_rela else (16 if is64 else 8)
+                count = section["size"] // entsize
+                for index in range(count):
+                    pos = section["offset"] + index * entsize
+                    if pos + entsize > len(data):
+                        break
+                    if is64:
+                        r_info = u64(pos + 8)
+                        r_type = r_info & 0xFFFFFFFF
+                        sym_index = r_info >> 32
+                    else:
+                        r_info = u32(pos + 4)
+                        r_type = r_info & 0xFF
+                        sym_index = r_info >> 8
+                    if r_type == copy_type and sym_index < len(dynsym_names):
+                        name = dynsym_names[sym_index]
+                        if name:
+                            copy_relocations.add(name)
 
     # Globals: name -> (file_offset or None, size)
     globals_map = {}
+    object_meta = {}
     for sym in syms:
         if (sym["info"] & 0xF) != STT_OBJECT:
             continue
@@ -1265,6 +1429,13 @@ def parse_elf(path):
         else:
             file_offset = va_to_offset(sym["value"])
         globals_map[name] = (file_offset, sym["size"])
+        object_meta[name] = {
+            "file_offset": file_offset,
+            "size": sym["size"],
+            "section_type": sec["type"],
+            "section_flags": sec["flags"],
+            "address": sym["value"],
+        }
 
     # 规范化符号映射：Ghidra 把符号名里的非标识符字符替换成 "_"（ELF 的
     # `dot.0` → Ghidra 标识符 `dot_0`）。globals_map 跳过了带 "."/"@"/"_"
@@ -1289,14 +1460,24 @@ def parse_elf(path):
         else:
             file_offset = va_to_offset(sym["value"])
         norm_syms[norm] = (file_offset, sym["size"])
+        object_meta[norm] = {
+            "file_offset": file_offset,
+            "size": sym["size"],
+            "section_type": sec["type"],
+            "section_flags": sec["flags"],
+            "address": sym["value"],
+        }
 
     # 函数符号的规范化名字集合（Ghidra 常量里也有函数，如 fileAction）
     func_syms = set()
+    func_meta = {}
     for sym in syms:
         name = sym["name"]
         if not name or (sym["info"] & 0xF) != STT_FUNC:
             continue
-        func_syms.add(re.sub(r"[^A-Za-z0-9_]", "_", name))
+        norm = re.sub(r"[^A-Za-z0-9_]", "_", name)
+        func_syms.add(norm)
+        func_meta[norm] = {"address": sym["value"], "size": sym["size"]}
 
     # Resolve pointer relocations (R_X86_64_64) for relocatable objects so that
     # arrays of string pointers can be reconstructed from .data.
@@ -1357,10 +1538,22 @@ def parse_elf(path):
         "kind": "elf",
         "data": data,
         "va_to_offset": va_to_offset,
+        "va_to_section": va_to_section,
         "globals": globals_map,
         "norm_syms": norm_syms,
+        "object_meta": object_meta,
+        "sections": secs,
+        "dynamic": dynamic,
+        "link_kind": link_kind,
+        "pie": pie,
+        "interp": interp,
+        "needed_libs": needed_libs,
         "func_syms": func_syms,
+        "func_meta": func_meta,
         "imported": imported,
+        "imported_functions": imported_functions,
+        "imported_objects": imported_objects,
+        "copy_relocations": copy_relocations,
         "pointer_size": ptr,
         "endian": end,
         "resolve_pointer": resolve_pointer,
@@ -1882,17 +2075,51 @@ def write_globals(binary, decomp_dir, out_path, files=None):
     return out_path
 
 
+def write_dynamic_imports(binary, decomp_dir, out_path, files=None):
+    """Declare dynamic data imports without defining local copies."""
+    lines = [
+        "/* Auto-generated by decompile_helper.py. */",
+        "#ifndef DYNAMIC_IMPORTS_H",
+        "#define DYNAMIC_IMPORTS_H",
+        "",
+    ]
+    imported_objects = set(binary.get("imported_objects", set()))
+    if imported_objects:
+        used = " ".join(
+            p.read_text(encoding="utf-8", errors="replace")
+            for p in _iter_files(decomp_dir, files)
+        )
+        usage = collect_global_usage(used)
+        used_names = collect_used_names(decomp_dir, files)
+        for name in sorted(imported_objects & used_names):
+            if name in LIBC_GLOBALS or not re.fullmatch(r"[A-Za-z_]\w*", name):
+                continue
+            info = usage.get(name, {})
+            if info.get("call"):
+                declaration = "extern void (*%s)();" % name
+            elif info.get("deref") or info.get("assign") or info.get("ptrassign"):
+                declaration = "extern undefined8 *%s;" % name
+            elif info.get("bitop") or info.get("intlit"):
+                declaration = "extern unsigned long %s;" % name
+            else:
+                declaration = "extern unsigned char %s[];" % name
+            lines.append(declaration)
+    lines.extend(["", "#endif", ""])
+    _write_text_if_changed(out_path, "\n".join(lines))
+    return out_path
+
+
 def write_makefile(out_dir, c_files, exe_name):
     lines = [
         "CC = gcc",
-        "CFLAGS = -w -include ghidra_types.h -include compat.h -include function_prototypes.h -include globals.h -I.",
+        "CFLAGS = -w -include ghidra_types.h -include compat.h -include dynamic_imports.h -include function_prototypes.h -include globals.h -I.",
         "SRCS = %s" % " ".join(c_files),
         "OBJS = $(SRCS:.c=.o)",
         "",
         "%s: $(OBJS)" % exe_name,
         "\t$(CC) -o $@ $(OBJS)",
         "",
-        "%.o: %.c ghidra_types.h compat.h globals.h",
+        "%.o: %.c ghidra_types.h compat.h dynamic_imports.h function_prototypes.h globals.h",
         "\t$(CC) $(CFLAGS) -c $< -o $@",
         "",
         ".PHONY: clean",
@@ -1929,12 +2156,12 @@ def write_build_ps1(out_dir, c_files, exe_name):
         "  if (-not $rebuild) {",
         "    $objTime = (Get-Item $obj).LastWriteTime",
         "    if ($objTime -lt (Get-Item $f).LastWriteTime) { $rebuild = $true }",
-        '    foreach ($dep in @("ghidra_types.h","compat.h","globals.h")) {',
+        '    foreach ($dep in @("ghidra_types.h","compat.h","dynamic_imports.h","function_prototypes.h","globals.h")) {',
         "      if ($objTime -lt (Get-Item $dep).LastWriteTime) { $rebuild = $true }",
         "    }",
         "  }",
         "  if ($rebuild) {",
-        '    & cl /nologo /utf-8 /w /c /I. /FI ghidra_types.h /FI compat.h /FI function_prototypes.h /FI globals.h "$f" /Fo"$obj"',
+        '    & cl /nologo /utf-8 /w /c /I. /FI ghidra_types.h /FI compat.h /FI dynamic_imports.h /FI function_prototypes.h /FI globals.h "$f" /Fo"$obj"',
         "    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
         "    $changed = $true",
         "  }",
@@ -2002,12 +2229,15 @@ def do_all(binary_path, decomp_dir, out_dir, map_path=None):
 
     write_types(out_dir / "ghidra_types.h")
     write_compat(out_dir / "compat.h")
+    write_dynamic_imports(binary, decomp_dir, out_dir / "dynamic_imports.h", kept)
     dup_names = find_dup_names(decomp_dir, kept)
     write_prototypes(decomp_dir, out_dir / "function_prototypes.h", kept, dup_names, binary)
     write_globals(binary, decomp_dir, out_dir / "globals.h", kept)
     write_data_defs(binary, decomp_dir, out_dir / "data_defs.c", kept)
 
     value_used = find_value_used_voids(decomp_dir, kept)
+    void_names = {n for ret, n, _p, _f in collect_functions(decomp_dir, kept)
+                  if ret == "void"}
     global_names = set(binary["globals"].keys())
     # 数组形式的全局变量（globals.h 里以 name[N] 声明），供数组赋值修复规则使用
     global_arrays = set()
@@ -2016,7 +2246,7 @@ def do_all(binary_path, decomp_dir, out_dir, map_path=None):
         global_arrays.add(m.group(1))
     for p in kept:
         repair_source_file(p, out_dir / p.name, value_used, global_names, dup_names,
-                           global_arrays)
+                           global_arrays, void_names=void_names)
 
     write_makefile(out_dir, [p.name for p in kept] + ["data_defs.c"], "rebuilt.exe")
     write_build_ps1(out_dir, [p.name for p in kept] + ["data_defs.c"], "rebuilt.exe")
@@ -2026,7 +2256,7 @@ def do_all(binary_path, decomp_dir, out_dir, map_path=None):
     print("  skipped stubs:     %d" % len(skipped))
     if filtered:
         print("  filtered syslib:   %d" % filtered)
-    print("  ghidra_types.h, compat.h, function_prototypes.h, globals.h, data_defs.c, Makefile, build.ps1")
+    print("  ghidra_types.h, compat.h, dynamic_imports.h, function_prototypes.h, globals.h, data_defs.c, Makefile, build.ps1")
 
     bad = []
     for p in kept:
