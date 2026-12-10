@@ -1,14 +1,21 @@
 """Verify binary data extraction respects object and file-backed boundaries."""
 
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins"))
 import decompile_helper as dh
 
 
+@pytest.mark.skipif(
+    shutil.which("gcc") is None or shutil.which("nm") is None,
+    reason="gcc/nm are unavailable",
+)
 def test_dat_entry_preserves_embedded_zero_bytes(tmp_path):
     source = tmp_path / "blob.c"
     source.write_text(

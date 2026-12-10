@@ -12,19 +12,20 @@ import fix_argcount as fa
 
 
 @pytest.mark.skipif(shutil.which("gcc") is None, reason="gcc is unavailable")
-def test_added_parameter_does_not_rename_existing_parameters(tmp_path):
+def test_parameter_reduction_preserves_existing_names(tmp_path):
     source = """typedef unsigned long long undefined8;
-int add(int a, int b)
+int add(int a, int b, int c)
 {
     return a + b;
 }
 int main(void)
 {
-    return add(2, 3, 99) == 5 ? 0 : 1;
+    return add(2, 3) == 5 ? 0 : 1;
 }
 """
-    repaired = fa.rewrite_params(source, "add", 3)
-    assert "int add(int a, int b, undefined8 param_3)" in repaired
+    repaired = fa.rewrite_params(source, "add", 2)
+    assert "int add(int a, int b)" in repaired
+    assert "undefined8" not in repaired
     assert "return a + b;" in repaired
 
     src = tmp_path / "argcount_test.c"
