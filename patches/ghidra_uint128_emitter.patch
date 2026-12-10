@@ -1,0 +1,176 @@
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/printc.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/printc.hh
+@@ -236,6 +236,9 @@
+   virtual void emitTypeDefinition(const Datatype *ct);
+   virtual bool checkPrintNegation(const Varnode *vn);
+   void pushTypePointerRel(const PcodeOp *op);
++  bool isWideArraySymbol(const Varnode *vn) const;
++  void pushWideIntegerValue(const Varnode *vn,const PcodeOp *op,uint4 mods);
++  void opWideBinary(const OpToken *tok,const PcodeOp *op);
+ public:
+   PrintC(Architecture *g,const string &nm="c-language");	///< Constructor
+   void setNULLPrinting(bool val) { option_NULL = val; }		///< Toggle the printing of a 'NULL' token
+@@ -291,24 +294,24 @@
+   virtual void opIntLessEqual(const PcodeOp *op) { opBinary(&less_equal,op); }
+   virtual void opIntZext(const PcodeOp *op,const PcodeOp *readOp);
+   virtual void opIntSext(const PcodeOp *op,const PcodeOp *readOp);
+-  virtual void opIntAdd(const PcodeOp *op) { opBinary(&binary_plus,op); }
+-  virtual void opIntSub(const PcodeOp *op) { opBinary(&binary_minus,op); }
++  virtual void opIntAdd(const PcodeOp *op) { opWideBinary(&binary_plus,op); }
++  virtual void opIntSub(const PcodeOp *op) { opWideBinary(&binary_minus,op); }
+   virtual void opIntCarry(const PcodeOp *op) { opFunc(op); }
+   virtual void opIntScarry(const PcodeOp *op) { opFunc(op); }
+   virtual void opIntSborrow(const PcodeOp *op) { opFunc(op); }
+   virtual void opInt2Comp(const PcodeOp *op) { opUnary(&unary_minus,op); }
+   virtual void opIntNegate(const PcodeOp *op) { opUnary(&bitwise_not,op); }
+-  virtual void opIntXor(const PcodeOp *op) { opBinary(&bitwise_xor,op); }
+-  virtual void opIntAnd(const PcodeOp *op) { opBinary(&bitwise_and,op); }
+-  virtual void opIntOr(const PcodeOp *op) { opBinary(&bitwise_or,op); }
+-  virtual void opIntLeft(const PcodeOp *op) { opBinary(&shift_left,op); }
+-  virtual void opIntRight(const PcodeOp *op) { opBinary(&shift_right,op); }
+-  virtual void opIntSright(const PcodeOp *op) { opBinary(&shift_sright,op); }
+-  virtual void opIntMult(const PcodeOp *op) { opBinary(&multiply,op); }
+-  virtual void opIntDiv(const PcodeOp *op) { opBinary(&divide,op); }
+-  virtual void opIntSdiv(const PcodeOp *op) { opBinary(&divide,op); }
+-  virtual void opIntRem(const PcodeOp *op) { opBinary(&modulo,op); }
+-  virtual void opIntSrem(const PcodeOp *op) { opBinary(&modulo,op); }
++  virtual void opIntXor(const PcodeOp *op) { opWideBinary(&bitwise_xor,op); }
++  virtual void opIntAnd(const PcodeOp *op) { opWideBinary(&bitwise_and,op); }
++  virtual void opIntOr(const PcodeOp *op) { opWideBinary(&bitwise_or,op); }
++  virtual void opIntLeft(const PcodeOp *op) { opWideBinary(&shift_left,op); }
++  virtual void opIntRight(const PcodeOp *op) { opWideBinary(&shift_right,op); }
++  virtual void opIntSright(const PcodeOp *op) { opWideBinary(&shift_sright,op); }
++  virtual void opIntMult(const PcodeOp *op) { opWideBinary(&multiply,op); }
++  virtual void opIntDiv(const PcodeOp *op) { opWideBinary(&divide,op); }
++  virtual void opIntSdiv(const PcodeOp *op) { opWideBinary(&divide,op); }
++  virtual void opIntRem(const PcodeOp *op) { opWideBinary(&modulo,op); }
++  virtual void opIntSrem(const PcodeOp *op) { opWideBinary(&modulo,op); }
+   virtual void opBoolNegate(const PcodeOp *op);
+   virtual void opBoolXor(const PcodeOp *op) { opBinary(&boolean_xor,op); }
+   virtual void opBoolAnd(const PcodeOp *op) { opBinary(&boolean_and,op); }
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/printc.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/printc.cc
+@@ -859,9 +859,123 @@
+   pushVn(vn0,op,mods);
+ }
+ 
++bool PrintC::isWideArraySymbol(const Varnode *vn) const
++
++{
++  if (vn->getSize() != 16) return false;
++  HighVariable *high = vn->getHigh();
++  if (high == 0 || high->getSymbol() == 0) return false;
++  Datatype *ct = high->getSymbol()->getType();
++  if (ct == 0) return false;
++  if (ct->getMetatype() == TYPE_ARRAY && ct->getSize() == 16) return true;
++  if (ct->getMetatype() == TYPE_UNKNOWN && ct->getSize() == 16) return true;
++  return false;
++}
++
++void PrintC::pushWideIntegerValue(const Varnode *vn,const PcodeOp *op,uint4 mods)
++
++{
++  const PcodeOp *def = vn->getDef();
++  if (isWideArraySymbol(vn) && def != 0 && def->code() == CPUI_PIECE) {
++    pushOp(&dereference,op);
++    pushOp(&typecast,op);
++    pushAtom(Atom("uint16 *",syntax,EmitMarkup::type_color,op));
++    pushOp(&addressof,op);
++    pushSymbol(vn->getHigh()->getSymbol(),vn,op);
++    return;
++  }
++  if (def != 0) {
++    switch (def->code()) {
++      case CPUI_COPY:
++        pushWideIntegerValue(def->getIn(0),def,mods);
++        return;
++      case CPUI_INT_OR:
++        opWideBinary(&bitwise_or,def);
++        return;
++      case CPUI_INT_XOR:
++        opWideBinary(&bitwise_xor,def);
++        return;
++      case CPUI_INT_AND:
++        opWideBinary(&bitwise_and,def);
++        return;
++      case CPUI_INT_LEFT:
++        opWideBinary(&shift_left,def);
++        return;
++      case CPUI_INT_RIGHT:
++        opWideBinary(&shift_right,def);
++        return;
++      case CPUI_INT_SRIGHT:
++        opWideBinary(&shift_sright,def);
++        return;
++      case CPUI_INT_ADD:
++        opWideBinary(&binary_plus,def);
++        return;
++      case CPUI_INT_SUB:
++        opWideBinary(&binary_minus,def);
++        return;
++      case CPUI_INT_MULT:
++        opWideBinary(&multiply,def);
++        return;
++      case CPUI_INT_DIV:
++      case CPUI_INT_SDIV:
++        opWideBinary(&divide,def);
++        return;
++      case CPUI_INT_REM:
++      case CPUI_INT_SREM:
++        opWideBinary(&modulo,def);
++        return;
++      default:
++        break;
++    }
++  }
++  pushVn(vn,op,mods);
++}
++
++void PrintC::opWideBinary(const OpToken *tok,const PcodeOp *op)
++
++{
++  if (op->getOut()->getSize() != 16) {
++    PrintLanguage::opBinary(tok,op);
++    return;
++  }
++  if (isSet(negatetoken)) {
++    tok = tok->negate;
++    unsetMod(negatetoken);
++    if (tok == (const OpToken *)0)
++      throw LowlevelError("Could not find fliptoken");
++  }
++  pushOp(tok,op);
++  if (op->code() == CPUI_INT_DIV || op->code() == CPUI_INT_SDIV ||
++      op->code() == CPUI_INT_REM || op->code() == CPUI_INT_SREM) {
++    pushWideIntegerValue(op->getIn(0),op,mods);
++    pushWideIntegerValue(op->getIn(1),op,mods);
++  }
++  else {
++    pushWideIntegerValue(op->getIn(1),op,mods);
++    pushWideIntegerValue(op->getIn(0),op,mods);
++  }
++}
++
+ void PrintC::opSubpiece(const PcodeOp *op)
+ 
+ {
++  if (op->getIn(0)->getSize() == 16 && op->getOut()->getSize() == 8) {
++    uintb offset = op->getIn(1)->getOffset();
++    if (offset == 0 || offset == 8) {
++      if (!option_nocasts) {
++        pushOp(&typecast,op);
++        pushType(op->getOut()->getHighTypeDefFacing());
++      }
++      if (offset == 8) {
++        pushOp(&shift_right,op);
++        pushWideIntegerValue(op->getIn(0),op,mods);
++        push_integer(64,8,false,syntax,(const Varnode *)0,op,0);
++      }
++      else
++        pushWideIntegerValue(op->getIn(0),op,mods);
++      return;
++    }
++  }
+   if (op->doesSpecialPrinting()) {		// Special printing means it is a field extraction
+     const Varnode *vn = op->getIn(0);
+     Datatype *ct = vn->getHighTypeReadFacing(op);

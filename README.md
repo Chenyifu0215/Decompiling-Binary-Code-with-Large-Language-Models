@@ -12,6 +12,16 @@
 - 根据伪代码、汇编和调用关系推断函数签名及函数体内部类型。
 - 提供 PySide6 桌面界面，以及单元、黄金回归和端到端测试。
 
+| 模块 | 状态 | 说明 |
+|---|---|---|
+| 批处理插件 `plugins/decompile_binary.py` | ✅ | PyGhidra headless 批量反编译、函数级并行、项目复用 |
+| 跳转表重建 `plugins/fix_jumptables.py` | ✅ | 未恢复的间接跳转恢复为真 `switch` |
+| 可编译工程生成 `plugins/decompile_helper.py` | ✅ | 类型、原型、全局数据、Makefile 与确定性改写 |
+| 静态修复工具链 `plugins/fix_*.py` | ✅ | 冲突、未声明、参数数、类型、位运算、LLM 签名/类型修复 |
+| 一键修复 `plugins/repair_pipeline.py` | ✅ | 跳转表→工程→冲突→签名→类型→规则→静态→编译 |
+| 静态修复闭环 `plugins/orchestrator.py` | ✅ | 编译—报错—补丁—重编译，多指标接受与回滚 |
+| 桌面界面 `plugins/decompile_gui.py` | ✅ | 反编译、签名、类型、工程生成、静态修复和动态修复入口 |
+
 > 本项目的收敛标准是“生成代码能编译并链接出 `rebuilt.exe`”：`orchestrator.py` 在某一轮 `make` 返回 0 时判定成功，命令以退出码 `0` 结束。这只是静态判据——能编译链接不等同于与原二进制运行行为一致，复杂类型、跳转表、静态链接运行库和被优化掉的语义仍可能需要人工分析与动态验证（`rebuilt.exe` 也可能启动即崩溃）。
 
 ## 文件夹分类原则
@@ -112,6 +122,33 @@ LLM 修复仍需自行设置 `LLM_API_KEY`（以及可选的 `LLM_BASE_URL`、`L
 
 本地环境的版本和验证摘要记录在 `../ghidra_tools/environment.json`。2026-11-02 的验证已通过小型 ELF 样本的反编译、工程生成、编译与运行，以及 WSLg 窗口启动；测试集为 179 通过、2 失败（数据提取中的零字节保留、固定样本的 `log_message` 参数数量），这些代码问题仍待修复。
 
+## 仓库目录结构
+
+```text
+.
+├── plugins/                      # 项目实现与公开说明
+│   ├── decompile_binary.py       # 批处理反编译（PyGhidra）
+│   ├── decompile_helper.py        # 生成可编译工程
+│   ├── fix_jumptables.py          # 跳转表重建
+│   ├── decompile_gui.py           # PySide6 桌面界面
+│   ├── repair_pipeline.py         # 一键修复流水线
+│   ├── orchestrator.py            # 静态修复总调度器
+│   ├── patch.py                   # 补丁引擎
+│   ├── llm.py                     # LLM/fallback 提议器
+│   ├── fix_signatures_llm.py      # LLM 签名修复
+│   ├── fix_types_llm.py           # LLM 类型修复
+│   ├── fix_argcount.py            # 参数数修复
+│   ├── fix_undeclared.py          # 未声明符号修复
+│   ├── fix_conflicts.py           # 系统头冲突修复
+│   ├── link_stage.py              # 严格链接门禁
+│   ├── diff_harness.py            # 运行时差分验证
+│   └── dynamic_repair.py          # 动态修复 V1 入口
+├── tests/                        # 测试代码、固定样本和实验资料
+├── ignore/                       # 本地环境与生成物，不进 Git
+├── README.md
+└── .gitignore
+```
+
 ## 快速开始
 
 以下命令都从仓库根目录执行。`sample.exe` 和 `./binaries` 是占位路径，请换成真实输入；扩展名不决定其实际二进制格式。已配置的 Linux/WSL 工作区请将下文命令的 `python` 替换为 `./scripts/run.sh python`，以加载完整运行环境。示例把运行结果写入 `ignore/generated/`，避免误提交生成物。
@@ -121,6 +158,10 @@ LLM 修复仍需自行设置 `LLM_API_KEY`（以及可选的 `LLM_BASE_URL`、`L
 ```bash
 python plugins/decompile_binary.py sample.exe \
   -o ignore/generated/decomp_out
+
+# 1.5 跳转表重建（把未恢复的间接跳转改成 switch）
+python plugins/fix_jumptables.py sample.exe \
+  ignore/generated/decomp_out/sample_decomp
 ```
 
 常见用法：
@@ -339,9 +380,11 @@ GUI 支持文件树、代码预览、日志和主题设置，单个输入时可�
 
 ## `tests/` 内容与测试方法
 
-- `test_core.py`：核心纯函数单元测试，覆盖文本改写、签名解析、错误解析、补丁引擎等。
+- `test_decompile.py`：核心、黄金与端到端测试，覆盖文本改写、签名解析、错误解析、补丁引擎和工程生成。
 - `test_golden.py`：黄金回归测试，对固定伪 C 输入执行整体修复并核对关键输出。
 - `test_e2e.py`：端到端测试，以固定反编译样本生成工程，再调用 Make 验证能否成功编译。
+- `test_gui.py`：PySide6 GUI 离屏测试。
+- `test_jumptables.py`：跳转表恢复纯函数测试。
 - `test_complex.o`：端到端测试使用的 ELF 目标文件。
 - `test_out_fixed/`：端到端测试使用的固定反编译 `.c` 样本。
 - `error.md`：GCC 常见 C 编译错误、典型信息和原因汇总。
@@ -356,7 +399,7 @@ GUI 支持文件树、代码预览、日志和主题设置，单个输入时可�
 python -m pytest -q tests
 
 # 不启动 Ghidra JVM 的核心与黄金测试
-python -m pytest -q tests/test_core.py tests/test_golden.py
+python -m pytest -q tests/test_decompile.py tests/test_golden.py
 
 # 端到端工程生成与编译测试（需要 Make/GCC）
 python -m pytest -q tests/test_e2e.py

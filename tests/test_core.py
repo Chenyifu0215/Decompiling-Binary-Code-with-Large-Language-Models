@@ -465,10 +465,10 @@ class TestNormalizeType:
 
 class TestSkipName:
     def test_underscore(self):
-        assert fsllm._skip_name("_init") is True
+        assert fsllm._skip_name("_init") is False
 
     def test_cold(self):
-        assert fsllm._skip_name("foo.cold") is True
+        assert fsllm._skip_name("foo.cold") is False
 
     def test_normal(self):
         assert fsllm._skip_name("bb_strtou") is False
@@ -576,20 +576,24 @@ class TestInferSignature:
 # --------------------------------------------------------------------------- #
 
 class TestRewriteParams:
-    def test_existing_names_are_preserved_when_adding(self):
-        text = "int add(int a,int b)\n{ return a+b; }\n"
-        assert fa.rewrite_params(text, "add", 3) == \
-            "int add(int a, int b, undefined8 param_3)\n{ return a+b; }\n"
+    def test_existing_names_are_preserved_when_reducing(self):
+        text = "int add(int a,int b,int c)\n{ return a+b; }\n"
+        assert fa.rewrite_params(text, "add", 2) == \
+            "int add(int a, int b)\n{ return a+b; }\n"
 
-    def test_pointer_declaration_is_preserved(self):
-        text = "int f(char *name, unsigned long count);"
-        assert fa.rewrite_params(text, "f", 3) == \
-            "int f(char *name, unsigned long count, undefined8 param_3);"
-
-    def test_added_name_does_not_collide(self):
-        text = "int f(int param_2);"
+    def test_pointer_declaration_is_preserved_when_reducing(self):
+        text = "int f(char *name, unsigned long count, int extra);"
         assert fa.rewrite_params(text, "f", 2) == \
-            "int f(int param_2, undefined8 param_2_2);"
+            "int f(char *name, unsigned long count);"
+
+    def test_new_parameter_without_evidence_is_not_synthesized(self):
+        text = "int add(int a,int b)\n{ return a+b; }\n"
+        assert fa.rewrite_params(text, "add", 3) == text
+
+    def test_array_suffix_spacing_is_normalized_when_reducing(self):
+        text = "void f(undefined1 param_1 [16], int param_2, int param_3);"
+        assert fa.rewrite_params(text, "f", 2) == \
+            "void f(undefined1 param_1[16], int param_2);"
 
 
 class TestCollectArgVotes:
