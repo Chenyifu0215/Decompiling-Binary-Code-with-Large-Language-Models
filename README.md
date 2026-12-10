@@ -531,6 +531,15 @@ artifacts:
   keep_rejected_candidates: false
 ```
 
+#### V2 离线验证选项
+
+- `tests.regression_manifest`：可选固定回归清单，格式与修复清单一致；只用于 `none` / `replay`。不得重复修复集用例 ID 或输入，也不得与独立评估清单共用内容。
+- `repair.max_compile_retries`：默认 `0`，允许 `0..5`，非零仅用于 `replay`。历史回放数组中的补丁列表仍有效；需要重试的数组项可改成 `{"patches": [初始补丁], "compile_retries": [[补丁一], [补丁二]]}`。每次重试用累计补丁在新副本上构建，只在上一轮构建失败时进行，不请求模型。
+- `repair.allow_functional_exploration`：默认 `false`，仅用于 `replay`。可以临时沿已失败用例的纯行为分歧继续验证，但不能破坏已经通过的用例；异常和 Sanitizer 失败不走此探索分支。最终报告及独立评估使用历史最佳产物，而不是最后一个探索产物。
+- 对参考和重编译源码均可维护的项目，可让两者输出预先约定的标量检查点文件，在修复清单的 `output_files` 中按阶段列出。对于无运行诊断的行为不一致，`replay` 模式的本地证据会显示首个不同文件和上一个匹配文件。比较基于文件大小和摘要，不自动注入、抓取或比对内部变量。
+
+用 `./scripts/run.sh python tests/eval_dynamic_metrics.py <runs目录>` 汇总该目录的 V2 报告。合成用例与真实反编译项目应分开汇总；空分母和无法计算的误拒绝率输出 `null`。
+
 普通编译固定为 `-std=gnu11 -O1 -g`；插桩编译额外使用
 `-fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -fno-pie -no-pie`，
 编译与链接同时插桩。使用非 PIE 插桩程序减少 ASan shadow address 冲突；普通构建遵循编译器默认 PIE 设置。

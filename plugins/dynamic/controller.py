@@ -15,11 +15,12 @@ import uuid
 
 from .builder import compile_profiles, resolve_build
 from .config import load_cases
-from .evidence import make_evidence
+from .diagnostics import parse_compile_errors
+from .evidence import make_compile_evidence, make_evidence, output_file_difference
 from .oracle import collect_reference, evaluate
 from .report import write_report
 from .runner import decode, environment, remaining_timeout, run_process
-from .validator import accept_candidate, failures
+from .validator import accept_candidate, allow_functional_exploration, failures, score
 from .workspace import apply_candidate, digest, snapshot, write_json
 
 
@@ -101,6 +102,62 @@ def preflight(config, root):
     return decode(version["stdout"]).decode("utf-8", "replace")
 
 
+def reserve_proposal(config, proposer, result, prompt, evidence):
+    settings = config["repair"]
+    # Conservative byte reservation, not an exact tokenizer/billing estimate.
+    reservation = len((prompt + json.dumps(evidence, ensure_ascii=False)).encode("utf-8")) + settings["max_completion_tokens"] + 1024
+    if result["llm_requests"] >= settings["max_llm_calls"] or result["reserved_tokens"] + reservation > settings["max_total_tokens"]:
+        return False
+    proposer.timeout = remaining_timeout(config, 120)
+    result["llm_requests"] += 1
+    result["reserved_tokens"] += reservation  # Failed requests consume reservation too.
+    return True
+
+
+def build_attempt(attempt, base_source, entry, inventory, config, decision, compile_fix=None):
+    """Apply cumulative corrections to fresh snapshots of the same baseline."""
+    settings = config["repair"]
+    scripted = isinstance(entry, dict)
+    if scripted:
+        if set(entry) != {"patches", "compile_retries"} or settings["proposer"] != "replay" or not settings.get("max_compile_retries"):
+            raise ValueError("scripted compile retries require offline replay and an enabled retry budget")
+        patches, retries = entry["patches"], entry["compile_retries"]
+        if not isinstance(patches, list) or not patches or not isinstance(retries, list):
+            raise ValueError("scripted replay requires patch and retry lists")
+    else:
+        patches, retries = entry, []
+    if scripted:
+        write_json(attempt / "patches.json", patches)
+    retry_limit = settings.get("max_compile_retries", 0)
+    limit = min(len(retries), retry_limit) if scripted else retry_limit if compile_fix else 0
+    for index in range(1 + limit):
+        candidate = attempt / "compile" / f"{index:04d}" if scripted or compile_fix else attempt
+        candidate.mkdir(parents=True, exist_ok=True)
+        if index:
+            patches = patches + correction
+        write_json(candidate / "patches.json", patches)
+        shutil.copytree(base_source, candidate / "source")
+        diff = apply_candidate(candidate / "source", patches, inventory, settings["max_files_per_patch"])
+        (candidate / "patch.diff").write_text(diff, encoding="utf-8")
+        decision["compile_retries"] = index
+        decision["build_artifact"] = candidate.relative_to(attempt).as_posix()
+        builds = compile_profiles(candidate / "source", candidate, config)
+        errors = {profile: parse_compile_errors(decode(build["stderr"]).decode("utf-8", "replace"),
+                                                inventory, candidate / "source")
+                  for profile, build in builds.items() if not build["ok"]}
+        if not errors:
+            break
+        write_json(candidate / "compile_errors.json", errors)
+        if index == limit:
+            break
+        correction = retries[index] if scripted else compile_fix(candidate, errors, diff)
+        if not scripted and correction == []:
+            break
+        if not isinstance(correction, list) or not correction:
+            raise ValueError("compile correction must be a nonempty patch list")
+    return candidate, patches, diff, builds
+
+
 def run(config, evaluation_manifest=None, progress=print):
     config = copy.deepcopy(config)
     name = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
@@ -110,7 +167,7 @@ def run(config, evaluation_manifest=None, progress=print):
     result = {"schema_version": 1, "project_id": config["project_id"], "run_dir": str(root),
               "status": "UNVERIFIED", "reason": "", "attempts": [], "accepted_count": 0,
               "llm_requests": 0, "reserved_tokens": 0, "repair_results": {}, "evaluation_results": None,
-              "validation_scope": "Executed cases only; not a proof of semantic equivalence."}
+              "validation_scope": "Executed repair, fixed regression and independent cases only; not a proof of semantic equivalence."}
     write_json(root / "manifest.json", {"config": config})
     progress("动态修复运行目录: " + str(root))
     stage = "environment"
@@ -138,7 +195,26 @@ def run(config, evaluation_manifest=None, progress=print):
             result["reason"] = "reference binary and nonempty repair manifest are required"
             write_json(root / "manifest.json", manifest)
             return result
+        if evaluation_manifest and (Path(repair_path).samefile(evaluation_manifest)
+                                    or digest(repair_path) == digest(evaluation_manifest)):
+            raise ValueError("repair manifest cannot be the independent evaluation manifest")
         cases = load_cases(repair_path)
+
+        def input_key(case):
+            return json.dumps({k: case[k] for k in ("args", "stdin", "files")}, sort_keys=True)
+
+        regression_path = config["tests"].get("regression_manifest")
+        if regression_path:
+            if config["repair"]["proposer"] == "llm":
+                raise ValueError("fixed regression manifests are only supported in offline modes")
+            if evaluation_manifest and (Path(regression_path).samefile(evaluation_manifest)
+                                        or digest(regression_path) == digest(evaluation_manifest)):
+                raise ValueError("regression manifest cannot be the independent evaluation manifest")
+            extra = load_cases(regression_path)
+            if {c["id"] for c in cases} & {c["id"] for c in extra} or {input_key(c) for c in cases} & {input_key(c) for c in extra}:
+                raise ValueError("regression cases must not repeat repair IDs or inputs")
+            cases.extend(extra)
+            result["fixed_regression_cases"] = [c["id"] for c in extra]
         inputs = root / "inputs"
         inputs.mkdir()
         shutil.copy2(reference_path, inputs / "reference")
@@ -160,7 +236,8 @@ def run(config, evaluation_manifest=None, progress=print):
         write_json(baseline / "reference.json", records)
         stage = "build"
         builds = compile_profiles(baseline / "source", baseline, config)
-        if not all(b["ok"] for b in builds.values()):
+        result["baseline_compiled"] = all(b["ok"] for b in builds.values())
+        if not result["baseline_compiled"]:
             result.update(status="STATIC_BLOCKED", reason="baseline normal or instrumented compilation failed")
             return result
         stage = "repair"
@@ -186,6 +263,21 @@ def run(config, evaluation_manifest=None, progress=print):
             write_json(inputs / "replay.json", replay)
             write_json(root / "manifest.json", manifest)
         no_progress = 0
+        history = []
+        extended_feedback = proposer is not None and proposer.runtime_feedback_enabled()
+
+        def compile_fix(candidate, errors, diff):
+            from llm import RUNTIME_COMPILE_PROMPT
+            if not any(errors.values()):
+                return []  # No project-local compiler locations to act on.
+            evidence = make_compile_evidence(candidate / "source", inventory, errors, diff, history)
+            if not reserve_proposal(config, proposer, result, RUNTIME_COMPILE_PROMPT, evidence):
+                return []
+            return proposer.propose_runtime_compile_fix(evidence, settings["max_completion_tokens"])
+
+        active = root / "best"
+        exploratory = settings.get("allow_functional_exploration", False) and settings["proposer"] == "replay"
+        protected = {cid for cid, row in current.items() if row["passed"]}
         stop = "repair tests already passed" if not failures(current) else "evaluation only"
         for index in range(settings["max_attempts"]):
             if not failures(current) or settings["proposer"] == "none":
@@ -197,46 +289,78 @@ def run(config, evaluation_manifest=None, progress=print):
             if settings["proposer"] == "replay" and index >= len(replay):
                 stop = "replay exhausted"
                 break
-            evidence = make_evidence(root / "best" / "source", inventory, cases, expected, current)
+            evidence = make_evidence(active / "source", inventory, cases, expected, current,
+                                     history=history if not proposer or extended_feedback else None)
             completion = settings["max_completion_tokens"]
             if proposer:
                 from llm import RUNTIME_PROMPT
-                # Conservative byte reservation, not an exact tokenizer/billing estimate.
-                reservation = len((RUNTIME_PROMPT + json.dumps(evidence, ensure_ascii=False)).encode("utf-8")) + completion + 1024
-                if result["llm_requests"] >= settings["max_llm_calls"] or result["reserved_tokens"] + reservation > settings["max_total_tokens"]:
+                if not reserve_proposal(config, proposer, result, RUNTIME_PROMPT, evidence):
                     stop = "LLM call/token reservation budget exhausted"
                     break
-                result["llm_requests"] += 1
-                result["reserved_tokens"] += reservation  # Failed requests consume reservation too.
-                proposer.timeout = remaining_timeout(config, 120)
             attempt = root / "attempts" / ("%04d" % (index + 1))
             attempt.mkdir(parents=True)
             row = {"attempt": index + 1, "accepted": False, "reason": ""}
+            if active != root / "best":
+                row["base_artifact"] = active.relative_to(root).as_posix()
             result["attempts"].append(row)
-            write_json(attempt / "evidence.json", evidence)
+            local_evidence = evidence | {"previous_attempts": history[-3:]}
+            if settings["proposer"] == "replay":
+                checkpoints = {}
+                for case in cases:
+                    cid = case["id"]
+                    if cid not in evidence["failures"] or not case["output_files"] or any(
+                            current[cid][p]["issues"] for p in ("normal", "instrumented")):
+                        continue
+                    differences = {}
+                    for profile in ("normal", "instrumented"):
+                        diff = output_file_difference(case["output_files"], expected[cid]["output_files"],
+                                                      current[cid][profile]["result"]["output_files"])
+                        if diff is not None:
+                            differences[profile] = diff
+                    if differences:
+                        checkpoints[cid] = differences
+                local_evidence["ordered_output_differences"] = checkpoints
+            write_json(attempt / "evidence.json", local_evidence)
             progress("候选补丁 %d：生成并验证" % (index + 1))
+            diff = ""
+            errors = {}
             try:
-                patches = proposer.propose_runtime_fix(evidence, completion) if proposer else replay[index]
-                write_json(attempt / "patches.json", patches)
-                shutil.copytree(root / "best" / "source", attempt / "source")
-                diff = apply_candidate(attempt / "source", patches, inventory, settings["max_files_per_patch"])
-                (attempt / "patch.diff").write_text(diff, encoding="utf-8")
-                proposed_builds = compile_profiles(attempt / "source", attempt, config)
+                entry = proposer.propose_runtime_fix(evidence, completion) if proposer else replay[index]
+                candidate, patches, diff, proposed_builds = build_attempt(
+                    attempt, active / "source", entry, inventory, config, row,
+                    compile_fix=compile_fix if extended_feedback and settings.get("max_compile_retries") else None)
                 if not all(b["ok"] for b in proposed_builds.values()):
                     row["reason"] = "candidate compilation failed"
+                    errors = json.loads((candidate / "compile_errors.json").read_text(encoding="utf-8"))
                 else:
                     proposed = evaluate(proposed_builds, cases, expected, config)
                     write_json(attempt / "cases.json", proposed)
+                    if candidate != attempt:
+                        write_json(candidate / "cases.json", proposed)
                     eligible, row["reason"] = accept_candidate(current, proposed)
-                    if eligible:
+                    if exploratory and not all(proposed[cid]["passed"] for cid in protected):
+                        eligible = False
+                        row["reason"] = "regression on a previously passing case"
+                    if eligible and score(proposed) > score(result["repair_results"]):
+                        parent_attempt = next((int(path.name) for path in (active, *active.parents)
+                                               if path.parent == root / "attempts"), None)
                         with commit_without_interrupts():
-                            promote(attempt, root)
+                            promote(candidate, root)
                             row["accepted"] = True
                             current = proposed
+                            active = root / "best"
+                            protected.update(cid for cid, case_row in proposed.items() if case_row["passed"])
                             result["repair_results"] = current
                             result["accepted_count"] += 1
                             with (root / "accepted_patches.jsonl").open("a", encoding="utf-8") as stream:
-                                stream.write(json.dumps({"attempt": index + 1, "patches": patches}, ensure_ascii=False) + "\n")
+                                stream.write(json.dumps({"attempt": index + 1, "patches": patches,
+                                                         **({"parent_attempt": parent_attempt} if parent_attempt is not None else {})}, ensure_ascii=False) + "\n")
+                    elif exploratory and (eligible or allow_functional_exploration(current, proposed, protected)):
+                        row.update(explored=True, reason="offline functional exploration; historical best retained")
+                        current, active = proposed, candidate
+                        protected.update(cid for cid, case_row in proposed.items() if case_row["passed"])
+                    elif eligible:
+                        row["reason"] = "candidate did not exceed the historical best"
             except TimeoutError as exc:
                 if not row["accepted"]:
                     row["reason"] = str(exc)
@@ -248,17 +372,26 @@ def run(config, evaluation_manifest=None, progress=print):
             except (ValueError, OSError, RuntimeError) as exc:
                 row["reason"] = str(exc)
             finally:
+                if not row["accepted"] and not row.get("explored"):
+                    history.append({"attempt_id": index + 1, "rejection_reason": row["reason"][:500],
+                                    "patch_diff": diff[:1500], "compiler_errors": errors})
+                    history = history[-3:]
                 write_json(attempt / "decision.json", row)
-                if not row["accepted"] and not config["artifacts"]["keep_rejected_candidates"]:
-                    if (attempt / "source").exists():
-                        shutil.rmtree(attempt / "source")
-                    for profile in ("normal", "instrumented"):
-                        (attempt / profile / "program").unlink(missing_ok=True)
+                if not config["artifacts"]["keep_rejected_candidates"]:
+                    staged = [attempt, *(attempt / "compile").glob("[0-9][0-9][0-9][0-9]")]
+                    for build_dir in staged:
+                        if (row["accepted"] or row.get("explored")) and build_dir.relative_to(attempt).as_posix() == row.get("build_artifact"):
+                            continue
+                        if (build_dir / "source").exists():
+                            shutil.rmtree(build_dir / "source")
+                        for profile in ("normal", "instrumented"):
+                            (build_dir / profile / "program").unlink(missing_ok=True)
                 if proposer:
                     result["llm_usage"] = proposer.usage()
-            progress(("接受" if row["accepted"] else "拒绝") + "：" + row["reason"])
+            progress(("接受" if row["accepted"] else "探索" if row.get("explored") else "拒绝") + "：" + row["reason"])
             no_progress = 0 if row["accepted"] else no_progress + 1
             stop = "attempt budget exhausted"
+        current = result["repair_results"]
         if failures(current):
             result.update(status="PARTIAL" if result["accepted_count"] else "NO_PROGRESS", reason=stop)
         else:
@@ -269,8 +402,6 @@ def run(config, evaluation_manifest=None, progress=print):
             if digest(evaluation_manifest) != manifest["evaluation_manifest_sha256"]:
                 raise ValueError("evaluation manifest changed during repair")
             heldout = load_cases(evaluation_manifest)
-            def input_key(case):
-                return json.dumps({k: case[k] for k in ("args", "stdin", "files")}, sort_keys=True)
             repair_inputs = {input_key(c) for c in cases}
             if any(input_key(c) in repair_inputs for c in heldout):
                 raise ValueError("independent evaluation must not repeat repair inputs")

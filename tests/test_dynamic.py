@@ -105,6 +105,7 @@ def test_llm_call_budget_includes_invalid_responses(project, monkeypatch):
 
     class FakeLLM:
         def _available(self): return True
+        def runtime_feedback_enabled(self): return False
         def usage(self): return {}
         def propose_runtime_fix(self, evidence, max_tokens):
             calls.append(evidence)

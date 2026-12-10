@@ -5,12 +5,46 @@ import json
 from .workspace import write_json
 
 
+def case_counts(cases):
+    if not cases:
+        return None
+    return {"passed": sum(row["passed"] for row in cases.values()), "total": len(cases)}
+
+
+def run_metrics(result):
+    before = result.get("baseline_results") or {}
+    after = result.get("repair_results") or {}
+    comparable = [cid for cid, row in before.items() if row["passed"] and cid in after]
+    return {
+        "baseline_compiled": result.get("baseline_compiled"),
+        "baseline_cases": case_counts(before),
+        "repair_cases": case_counts(after),
+        "independent_cases": case_counts(result.get("evaluation_results")),
+        "fixed_regression_count": len(result.get("fixed_regression_cases", [])),
+        "regressed_cases": sum(not after[cid]["passed"] for cid in comparable),
+        "baseline_passed_cases_compared": len(comparable),
+        "attempts": len(result["attempts"]),
+        "accepted_attempts": result["accepted_count"],
+        "exploratory_attempts": sum(bool(row.get("explored")) for row in result["attempts"]),
+        "compile_retries": sum(row.get("compile_retries", 0) for row in result["attempts"]),
+        "elapsed_seconds": result.get("elapsed_seconds"),
+    }
+
+
 def write_report(root, result):
+    result["metrics"] = metrics = run_metrics(result)
     write_json(root / "results.json", result)
     payload = html.escape(json.dumps(result, ensure_ascii=False, indent=2))
     def escape(value):
         return html.escape(str(value))
 
+    summaries = []
+    for label, key in (("修复前", "baseline_cases"), ("修复后", "repair_cases"), ("独立评估", "independent_cases")):
+        counts = metrics[key]
+        value = "%d/%d" % (counts["passed"], counts["total"]) if counts else "未完成"
+        summaries.append(f"<li>{label}：{value}</li>")
+    summaries.append("<li>固定回归用例：%d；接受候选：%d/%d</li>" % (
+        metrics["fixed_regression_count"], metrics["accepted_attempts"], metrics["attempts"]))
     rows = []
     for label, key in (("修复前", "baseline_results"), ("修复后", "repair_results"), ("独立评估", "evaluation_results")):
         cases = result.get(key) or {}
@@ -23,7 +57,7 @@ def write_report(root, result):
     attempts = []
     for row in result["attempts"]:
         attempts.append('<li><a href="attempts/%04d/decision.json">候选 %d</a>：%s — %s</li>' %
-                        (row["attempt"], row["attempt"], "接受" if row["accepted"] else "拒绝", escape(row["reason"])))
+                        (row["attempt"], row["attempt"], "接受" if row["accepted"] else "探索" if row.get("explored") else "拒绝", escape(row["reason"])))
     content = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>动态修复报告</title><style>body{font:16px system-ui;max-width:1100px;margin:40px auto;padding:0 24px;color:#172433}
@@ -34,13 +68,15 @@ strong{background:#e8eef9;padding:5px 12px;border-radius:6px}td:last-child{overf
 <p>REASON</p>
 <p>测试通过仅说明已执行的用例通过，不构成程序语义等价证明。</p>
 <p><a href="results.json">完整 JSON</a> · <a href="manifest.json">运行清单</a> · <a href="best/">最佳工程</a></p>
+<h2>用例统计</h2><ul>METRICS</ul>
 <table><thead><tr><th>阶段</th><th>用例</th><th>结果</th><th>问题</th></tr></thead><tbody>ROWS</tbody></table>
 <h2>补丁决策</h2><ol>ATTEMPTS</ol>
 <details><summary>完整结果（stdout/stderr 使用 base64 保存原始字节）</summary><pre>PAYLOAD</pre></details></html>"""
     # Replace template markers before inserting user-controlled content.
     import string
-    for marker in ("STATUS", "REASON", "ROWS", "ATTEMPTS", "PAYLOAD"):
+    for marker in ("STATUS", "REASON", "METRICS", "ROWS", "ATTEMPTS", "PAYLOAD"):
         content = content.replace(marker, "${" + marker + "}")
     content = string.Template(content).substitute(STATUS=escape(result["status"]), REASON=escape(result["reason"]),
-                                                  ROWS="".join(rows), ATTEMPTS="".join(attempts), PAYLOAD=payload)
+                                                  METRICS="".join(summaries), ROWS="".join(rows),
+                                                  ATTEMPTS="".join(attempts), PAYLOAD=payload)
     (root / "report.html").write_text(content, encoding="utf-8")
