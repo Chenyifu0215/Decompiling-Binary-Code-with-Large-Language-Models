@@ -13,17 +13,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
       - name: Install lightweight test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest PyYAML
+          python -m pip install pytest PyYAML
 
       - name: Verify gcc and make availability
         run: |
@@ -31,4 +31,23 @@ jobs:
           make --version
 
       - name: Run unit test suite (offline, no Ghidra/LLM required)
-        run: pytest -q
+        id: suite
+        run: python -m pytest -q --junitxml="$RUNNER_TEMP/pytest.xml"
+
+      - name: Annotate failing tests
+        if: failure() && steps.suite.outcome == 'failure'
+        run: |
+          python - <<'PYTHON'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          report = Path(os.environ["RUNNER_TEMP"]) / "pytest.xml"
+          if report.is_file():
+              for case in ElementTree.parse(report).iter("testcase"):
+                  for problem in case:
+                      if problem.tag in ("failure", "error"):
+                          name = f"{case.get('classname')}.{case.get('name')}"
+                          message = f"{name} — {problem.get('message', '')[:600]}"
+                          print("::error::" + message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+          PYTHON
