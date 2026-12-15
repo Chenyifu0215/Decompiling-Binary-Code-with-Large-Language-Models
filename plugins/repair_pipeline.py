@@ -694,6 +694,23 @@ def _run_repairs(args, binary, decomp_dir, build_dir, recorder, summary):
     return 0
 
 
+def _dynamic_result_path(build_dir, config_path):
+    """Keep the handoff outside a build that doubles as the runtime source."""
+    default = build_dir / "dynamic_result.json"
+    sibling = build_dir.with_name(build_dir.name + ".dynamic_result.json")
+    try:
+        from dynamic.config import load_config
+    except ImportError:
+        # Windows can run the dynamic CLI with PyYAML installed only in WSL.
+        return sibling
+    try:
+        source = Path(load_config(config_path)["target"]["source_dir"])
+    except (ValueError, OSError):
+        # Leave configuration error reporting to the dynamic CLI.
+        return default
+    return sibling if source == build_dir else default
+
+
 def _final_gates(args, binary, decomp_dir, build_dir, recorder):
     start = time.monotonic()
     code = None
@@ -738,9 +755,11 @@ def _final_gates(args, binary, decomp_dir, build_dir, recorder):
         recorder.record("链接门禁", status="skipped", returncode=None,
                         detail="upstream failed" if args.run_link_stage else "disabled")
     if args.dynamic_config and passed:
+        result_path = _dynamic_result_path(build_dir, args.dynamic_config)
         cmd = build_dynamic_repair_cmd(PYTHON, SCRIPT_DIR, args.dynamic_config,
                                        evaluation_manifest=args.dynamic_eval_manifest,
-                                       result_file=build_dir / "dynamic_result.json")
+                                       result_file=result_path)
+        recorder.final["dynamic_result_file"] = str(result_path)
         recorder.final["dynamic_config"] = str(Path(args.dynamic_config).resolve())
         passed = recorder.step("动态修复", cmd) == 0
         recorder.final["dynamic_ok"] = passed
@@ -768,6 +787,8 @@ def main():
     summary = Path(args.summary_report).absolute() if args.summary_report else build_dir / "pipeline_summary.json"
     protected = [binary, args.map, args.sigs, args.dynamic_config, args.dynamic_eval_manifest,
                  build_dir / "dynamic_result.json", build_dir / "proto_check_final.json"]
+    if args.dynamic_config:
+        protected.append(build_dir.with_name(build_dir.name + ".dynamic_result.json"))
     if args.run_link_stage:
         protected.extend([build_dir / "link_report.json", build_dir / (args.link_out_exe or "rebuilt_stub.exe")])
     if summary.is_dir() or summary.resolve() in {Path(path).resolve() for path in protected if path}:

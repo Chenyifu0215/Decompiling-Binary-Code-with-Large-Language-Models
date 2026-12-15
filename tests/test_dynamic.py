@@ -241,3 +241,38 @@ def test_runtime_llm_contract(monkeypatch):
     assert proposer.propose_runtime_fix({"failures": {}}, max_tokens=123) == []
     assert captured["max_tokens"] == 123
     assert "runtime" in captured["system"]
+
+
+def test_pipeline_rebuilds_generated_project_and_validates_replay(project):
+    """Use the static build itself as runtime source, including the import header."""
+    import decompile_helper
+    import yaml
+
+    directory, _ = project
+    source = directory / "source"
+    for name in ("ghidra_types.h", "compat.h", "function_prototypes.h", "globals.h"):
+        (source / name).touch()
+    (source / "dynamic_imports.h").write_text("typedef int imported_type;\n")
+    main = source / "main.c"
+    main.write_text(main.read_text().replace("int n =", "imported_type n ="))
+    original = digest(main)
+    decompile_helper.write_makefile(source, ["main.c"], "rebuilt.exe")
+    config = directory / "config.yaml"
+    settings = yaml.safe_load(config.read_text())
+    del settings["build"]["sources"], settings["build"]["force_include"]
+    config.write_text(yaml.safe_dump(settings))
+
+    proc = subprocess.run([
+        sys.executable, str(ROOT / "plugins/repair_pipeline.py"),
+        str(directory / "reference"), str(source), "--build-dir", str(source),
+        "--skip-jumptables", "--skip-signatures", "--skip-types", "--skip-rules",
+        "--skip-static", "--skip-link-repair", "--skip-llm-link-repair", "--no-prototype-fix",
+        "--dynamic-config", str(config), "--dynamic-eval-manifest", str(directory / "evaluation.json"),
+    ], capture_output=True, text=True, timeout=90)
+    summary = json.loads((source / "pipeline_summary.json").read_text())["final"]
+    result = json.loads(Path(summary["dynamic_result_file"]).read_text())
+    assert proc.returncode == 0, (proc.stdout, proc.stderr, result["reason"])
+    assert summary["compile_ok"] and summary["proto_ok"] and summary["dynamic_ok"]
+    assert result["status"] == "TEST_VALIDATED"
+    assert result["accepted_count"] == 1 and result["metrics"]["regressed_cases"] == 0
+    assert digest(main) == original

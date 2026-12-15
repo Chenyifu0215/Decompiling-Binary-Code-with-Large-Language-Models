@@ -108,3 +108,26 @@ def test_summary_cannot_replace_binary(pipeline):
     argv += ["--summary-report", argv[1]]
     assert rp.main() != 0
     assert Path(argv[1]).read_bytes() == b"ELF"
+
+
+def test_static_build_as_runtime_source_keeps_result_outside_source(pipeline, tmp_path, monkeypatch):
+    import dynamic_repair
+    import dynamic.controller
+
+    argv, build = pipeline
+    config = tmp_path / "dynamic.yaml"
+    config.write_text("schema_version: 1\ntarget:\n  source_dir: build\n")
+    argv += ["--no-proto-gate", "--dynamic-config", str(config)]
+    monkeypatch.setattr(dynamic.controller, "run", lambda *a, **kw: {"status": "TEST_VALIDATED"})
+
+    def invoke_cli(name, cmd):
+        assert Path(cmd[1]).stem == "dynamic_repair"
+        return dynamic_repair.main(cmd[2:])
+
+    monkeypatch.setattr(rp, "run_step", invoke_cli)
+    assert rp.main() == 0
+    summary = json.loads((build / "pipeline_summary.json").read_text())
+    result = Path(summary["final"]["dynamic_result_file"])
+    assert result == tmp_path / "build.dynamic_result.json"
+    assert json.loads(result.read_text())["status"] == "TEST_VALIDATED"
+    assert not (build / "dynamic_result.json").exists()

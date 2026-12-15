@@ -63,7 +63,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from build_utils import to_wsl, write_json_atomic
+from build_utils import PSEUDOC_HEADERS, to_wsl, write_json_atomic
 
 # --------------------------------------------------------------------------- #
 # Path / toolchain helpers
@@ -101,12 +101,7 @@ MAX_LINK_ATTEMPTS = 6
 
 #: CFLAGS prefix mandated by the build Makefile for stub translation units.
 BASE_CFLAGS = ["-w"]
-INCLUDE_HEADERS = [
-    "ghidra_types.h",
-    "compat.h",
-    "function_prototypes.h",
-    "globals.h",
-]
+INCLUDE_HEADERS = list(PSEUDOC_HEADERS)
 
 #: Intrinsic symbols we know how to provide with a weak compat implementation.
 SUPPORTED_INTRINSICS = ("SUB168", "ZEXT816", "SUB164")

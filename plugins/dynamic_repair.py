@@ -21,7 +21,8 @@ def validate_result_path(path, config, config_path, evaluation_path):
     target = Path(path).resolve()
     source = Path(config["target"]["source_dir"])
     protected = [config_path, evaluation_path, config["target"]["reference_binary"],
-                 config["tests"]["repair_manifest"], config["repair"]["replay_file"]]
+                 config["tests"]["repair_manifest"], config["tests"].get("regression_manifest"),
+                 config["repair"]["replay_file"]]
     if target == source or source in target.parents or any(target == Path(p).resolve() for p in protected if p):
         raise ValueError("result-file must not overwrite source, configuration or test inputs")
     if not target.parent.is_dir() or target.is_dir():

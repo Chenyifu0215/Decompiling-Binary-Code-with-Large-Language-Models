@@ -34,7 +34,8 @@ def load_config(path):
         raise ValueError("unknown configuration sections: " + str(set(raw) - allowed))
     defaults = {
         "target": {"source_dir": None, "reference_binary": None},
-        "build": {"compiler": "gcc", "sources": None, "force_include": None, "libraries": ["m"], "timeout_seconds": 60},
+        "build": {"compiler": "gcc", "sources": None, "force_include": None,
+                  "pseudoc_compat": None, "libraries": ["m"], "timeout_seconds": 60},
         "execution": {"timeout_seconds": 3, "instrumented_timeout_seconds": 10,
                       "max_output_bytes": 1048576, "reference_repeats": 2,
                       "compare_stderr": False, "environment": {}},
@@ -78,6 +79,9 @@ def load_config(path):
                     raise ValueError("build." + key + " must be a nonempty list")
             for value in values:
                 relative_name(value)
+    compat = c["build"]["pseudoc_compat"]
+    if compat is not None and not isinstance(compat, bool):
+        raise ValueError("build.pseudoc_compat must be boolean or null")
     if not isinstance(c["build"]["compiler"], str) or not c["build"]["compiler"]:
         raise ValueError("build.compiler must be an executable name/path")
     libs = c["build"]["libraries"]

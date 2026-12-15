@@ -24,6 +24,11 @@ import struct
 import sys
 from pathlib import Path
 
+if __package__:
+    from .build_utils import PSEUDOC_COMPAT_LINE, PSEUDOC_HEADERS
+else:
+    from build_utils import PSEUDOC_COMPAT_LINE, PSEUDOC_HEADERS
+
 
 def _write_text_if_changed(path, text):
     """Write only when content differs, preserving mtimes for incremental builds."""
@@ -2280,8 +2285,9 @@ def write_makefile(out_dir, c_files, exe_name):
     lines = [
         "CC = gcc",
         # Preserve the GCC 13 build policy for partially typed Ghidra output.
-        "PSEUDOC_COMPAT ?= -Wno-error=int-conversion -Wno-error=incompatible-pointer-types",
-        "CFLAGS = -std=gnu11 -w $(PSEUDOC_COMPAT) -MMD -MP -include ghidra_types.h -include compat.h -include dynamic_imports.h -include function_prototypes.h -include globals.h -I.",
+        PSEUDOC_COMPAT_LINE,
+        "CFLAGS = -std=gnu11 -w $(PSEUDOC_COMPAT) -MMD -MP "
+        + " ".join("-include " + h for h in PSEUDOC_HEADERS) + " -I.",
         "SRCS = %s" % " ".join(c_files),
         "OBJS = $(SRCS:.c=.o)",
         "DEPS = $(OBJS:.o=.d)",
@@ -2290,7 +2296,7 @@ def write_makefile(out_dir, c_files, exe_name):
         "%s: $(OBJS)" % exe_name,
         "\t$(CC) -o $@ $(OBJS) $(LDLIBS)",
         "",
-        "%.o: %.c ghidra_types.h compat.h dynamic_imports.h function_prototypes.h globals.h",
+        "%.o: %.c " + " ".join(PSEUDOC_HEADERS),
         "\t$(CC) $(CFLAGS) -c $< -o $@",
         "",
         "-include $(DEPS)",
@@ -2329,12 +2335,13 @@ def write_build_ps1(out_dir, c_files, exe_name):
         "  if (-not $rebuild) {",
         "    $objTime = (Get-Item $obj).LastWriteTime",
         "    if ($objTime -lt (Get-Item $f).LastWriteTime) { $rebuild = $true }",
-        '    foreach ($dep in @("ghidra_types.h","compat.h","dynamic_imports.h","function_prototypes.h","globals.h")) {',
+        '    foreach ($dep in @(' + ",".join(f'"{h}"' for h in PSEUDOC_HEADERS) + ')) {',
         "      if ($objTime -lt (Get-Item $dep).LastWriteTime) { $rebuild = $true }",
         "    }",
         "  }",
         "  if ($rebuild) {",
-        '    & cl /nologo /utf-8 /w /c /I. /FI ghidra_types.h /FI compat.h /FI dynamic_imports.h /FI function_prototypes.h /FI globals.h "$f" /Fo"$obj"',
+        '    & cl /nologo /utf-8 /w /c /I. '
+        + " ".join("/FI " + h for h in PSEUDOC_HEADERS) + ' "$f" /Fo"$obj"',
         "    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
         "    $changed = $true",
         "  }",

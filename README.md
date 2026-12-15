@@ -517,7 +517,8 @@ target:
 build:
   compiler: gcc
   # sources: [main.c, data_defs.c]  # 可省略：读取 helper 的静态 SRCS 列表或发现 .c
-  # force_include: []             # 可省略：自动识别 helper 的四个兼容头文件
+  # force_include: []             # 省略会自动识别生成的头文件，空列表禁用强制包含
+  # pseudoc_compat: false         # 省略则自动识别，false 使用编译器默认诊断，true 启用伪 C 兼容选项
   libraries: [m]
   timeout_seconds: 60
 execution:
@@ -542,6 +543,14 @@ artifacts:
   output_dir: ./runs             # 不得与 source_dir 相互包含
   keep_rejected_candidates: false
 ```
+
+#### 从静态工程接入动态修复
+
+将 `target.source_dir` 指向一键修复使用的构建目录，`target.reference_binary` 指向原始可执行 ELF，`artifacts.output_dir` 设在源码目录之外。配置中的相对路径以 YAML 所在目录为准。已有静态工程可直接交给动态 CLI，也可以给 `repair_pipeline.py` 传入 `--dynamic-config config.yaml --dynamic-eval-manifest evaluation.json`。动态阶段从源码快照重新编译两个版本。
+
+- 省略 `build.force_include` 时按顺序包含工程中存在的 `ghidra_types.h`、`compat.h`、`dynamic_imports.h`、`function_prototypes.h` 和 `globals.h`。明确给出列表时按列表执行。
+- 省略 `build.pseudoc_compat` 时，动态构建识别生成器写入 Makefile 的标准 `PSEUDOC_COMPAT` 声明。普通与插桩构建都只对整数和指针转换、不兼容指针类型这两类诊断采用兼容选项。旧工程可显式设为 `true`，静态阶段使用 `make -B PSEUDOC_COMPAT=` 时可设为 `false`。动态阶段不会执行 Makefile 或照搬自定义编译参数。
+- 一键流水线的 `pipeline_summary.json` 中 `final.dynamic_result_file` 记录结果路径。构建目录同时作为动态源码目录时，结果写到同级的 `<构建目录名>.dynamic_result.json`，避免向源码目录写入动态结果。其他工程默认写到构建目录下的 `dynamic_result.json`。
 
 #### V2 离线验证选项
 

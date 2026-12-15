@@ -8,6 +8,14 @@ import tempfile
 from pathlib import Path
 
 
+# Keep generated projects and runtime rebuilds on the same header order.
+PSEUDOC_HEADERS = (
+    "ghidra_types.h", "compat.h", "dynamic_imports.h", "function_prototypes.h", "globals.h",
+)
+PSEUDOC_COMPAT_FLAGS = ("-Wno-error=int-conversion", "-Wno-error=incompatible-pointer-types")
+PSEUDOC_COMPAT_LINE = "PSEUDOC_COMPAT ?= " + " ".join(PSEUDOC_COMPAT_FLAGS)
+
+
 def is_windows_platform() -> bool:
     return platform.system() == "Windows"
 
