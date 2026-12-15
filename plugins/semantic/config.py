@@ -78,7 +78,7 @@ def settings(args):
 
     upstream = load_upstream_dynamic_run(args.dynamic_run) if args.dynamic_run else None
     config = upstream["config"] if upstream else load_config(args.config)
-    if args.operations != "rename_local":
+    if args.operations not in ("rename_local", "add_comments"):
         raise ValueError("operation has no registered verifier")
     if not config["tests"]["repair_manifest"] or not config["target"]["reference_binary"]:
         raise ValueError("reference_binary and repair_manifest required")
@@ -104,5 +104,6 @@ def settings(args):
                             max_llm_calls=args.max_llm_calls, max_total_tokens=args.max_total_tokens,
                             max_attempts=args.max_attempts, max_total_seconds=args.max_seconds,
                             proposer=args.mode, replay_file=None)
-    config["artifacts"]["output_dir"] = str(output)
+    config["artifacts"].update(output_dir=str(output),
+                               keep_rejected_candidates=bool(getattr(args, "keep_rejected_candidates", False)))
     return config, upstream

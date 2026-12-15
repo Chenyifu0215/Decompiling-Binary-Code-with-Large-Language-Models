@@ -181,6 +181,11 @@ def test_cli_replay(project):
     assert "int count =" in (root / "best/source/main.c").read_text()
     assert (base / "source/main.c").read_bytes() == (base / "reference.c").read_bytes()
     assert json.loads((root / "accepted_renames.jsonl").read_text())["old_name"] == "n"
+    assert result["metrics"]["active_renamed_symbols_count"] == 1
+    assert result["metrics"]["reverted_to_baseline"] is False
+    assert json.loads((root / "accepted_renames.jsonl").read_text())["active_in_best"] is True
+    assert json.loads((root / "manifest.json").read_text())["model"] is None
+    assert (root / "attempts/0001/normal/program").is_file()
     assert "&lt;script&gt;" in (root / "report.html").read_text()
     checks = json.loads((root / "attempts/0001/checks.json").read_text())
     assert checks["proto"]["status"] == "skipped" and checks["alpha_equivalent"]
@@ -217,6 +222,13 @@ def test_eval_reverts(project):
     source.write_text(source.read_text().replace("return 0;", "return n == 5;"))
     result = controller.run(parse_args(argv))
     assert result["status"] == "EVAL_REGRESSED"
+    root = Path(result["run_dir"])
+    metrics = json.loads((root / "results.json").read_text())["metrics"]
+    assert metrics["renamed_symbols_count"] == 1
+    assert metrics["active_renamed_symbols_count"] == 0
+    assert metrics["reverted_to_baseline"] is True
+    assert json.loads((root / "accepted_renames.jsonl").read_text())["active_in_best"] is False
+    assert "已回退" in (root / "report.html").read_text()
     assert result["metrics"]["eval_regressed_reverts"] == result["metrics"]["accepted_attempts"] == 1
     assert (Path(result["run_dir"]) / "best/source/main.c").read_bytes() == source.read_bytes()
 
@@ -322,3 +334,314 @@ def test_reverse_mapping_alone_cannot_authorize_field_changes():
     assert operator.check_alpha_equivalence(src, both, (0, len(src)), (0, len(both)), {b"total": b"x"})
     assert not controller.verify_local_edit(src, both, func, advice)
     assert controller.verify_local_edit(src, both.replace(b"->total", b"->x"), func, advice)
+
+
+def test_advisor_keeps_literals_and_bounds_context(monkeypatch):
+    from semantic.advisor import LLMAdvisor, prepare_llm_function_source
+
+    raw = br'''int f(){/* private */printf("count=%d\n", x); // private
+    fopen("http://host/*path*/", "rb"); return strcmp(s, "\"--help");}'''
+    advisor = LLMAdvisor({"repair": {"max_completion_tokens": 800}}, {})
+    monkeypatch.setattr("semantic.advisor.reserve_proposal", lambda *args: True)
+    seen = {}
+    monkeypatch.setattr(advisor.proposer, "propose_semantic_renames",
+                        lambda context, limit: seen.update(context) or [])
+    plan = dict(function="f", operation="rename_local", allowed=["v1"], symbols=[])
+    advisor.suggest(plan, raw, 0)
+    assert "private" not in seen["source"]
+    for fragment in (r'"count=%d\n"', '"http://host/*path*/"', '"rb"', r'"\"--help"'):
+        assert fragment in seen["source"]
+    commented = b"int/*" + b"x"*20000 + b"*/x; //hidden\\\r\nhidden\r\nreturn x;"
+    assert prepare_llm_function_source(commented).strip() == "int x;  \r\nreturn x;"
+    long = ('int f(){"' + '中' * 16001 + '";return 0;}').encode()
+    for limit in (100, 16000):
+        text = prepare_llm_function_source(long, limit)
+        assert len(text) <= limit and "truncated" in text
+        assert text.startswith("int f()") and text.endswith("return 0;}")
+
+
+def test_header_macro_parameters_do_not_block_renames(tmp_path):
+    from semantic.referee import select
+
+    header = b"/*\n#define fake 0\n*/\n#define CONCAT(a, count) \\\n ((a)+(count))\n#define combine(x) CONCAT(x,1)\n"
+    assert analyzer.mask_noncode_bytes(header)[1] == {"CONCAT", "combine"}
+    (tmp_path / "types.h").write_bytes(header)
+    path = tmp_path / "f.c"
+    path.write_bytes(b"int f(){int count=2;return combine(count);}")
+    func, _ = select(tmp_path, ["f.c"], analyzer.FallbackCAnalyzer(), set())
+    assert func.symbols["v1"].name == "count"
+    path.write_bytes(b"int f(){int local_c=2;return combine(local_c);}")
+    func, plan = select(tmp_path, ["f.c"], analyzer.FallbackCAnalyzer(), set())
+    advice = dict(symbol="v1", name="count", evidence="number")
+    assert b"combine(count)" in operator.apply_local_renames(path.read_bytes(), func, plan, [advice]).new_source_bytes
+    with pytest.raises(ValueError, match="macro_collision"):
+        operator.apply_local_renames(path.read_bytes(), func, plan, [dict(advice, name="combine")])
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+def test_splicing_is_local_to_function(newline):
+    src = (b"#define INC(x) \\\n ((x)+1)\nint ok(){int local_1c=0;return INC(local_1c);}\n"
+           b"int skip(){int y=1;return y\\\n+1;}\n").replace(b"\n", newline)
+    ok, skip = analyzer.FallbackCAnalyzer().analyze_file(src, "a.c")
+    assert ok.symbols["v1"].name == "local_1c"
+    assert not skip.symbols and "y" in skip.skipped_symbols
+
+
+def test_compile_args_and_priority(tmp_path):
+    from semantic.referee import select
+
+    seen = []
+
+    class Recording(analyzer.FallbackCAnalyzer):
+        def analyze_file(self, source_bytes, file_path, compile_args=None):
+            seen.append(compile_args)
+            return super().analyze_file(source_bytes, file_path, compile_args)
+
+    (tmp_path / "a.c").write_text("int z(){int local_1=1;return local_1;}\n"
+                                  "int b(){int local_2=2;return local_2;}\n"
+                                  "int c(){int local_3=1, n=2;return local_3+n;}")
+    build = {"force_include": ["ghidra_types.h", "compat.h"]}
+    f, _ = select(tmp_path, ["a.c"], Recording(), set(), build_config=build)
+    assert seen == [["-std=gnu11", "-I", str(tmp_path), "-include", str(tmp_path / "ghidra_types.h"),
+                     "-include", str(tmp_path / "compat.h")]]
+    assert f.name == "c"
+    assert select(tmp_path, ["a.c"], Recording(), {("a.c", "c")})[0].name == "b"
+
+
+def test_used_macro_dependencies_stay_local(tmp_path):
+    from semantic.referee import select
+
+    (tmp_path / "x.h").write_text("#define VALUE x\n#define NEXT VALUE\n")
+    (tmp_path / "a.c").write_text("int f(){int x=1;return NEXT;} int g(){int x=0;return x;}")
+    f, _ = select(tmp_path, ["a.c"], analyzer.FallbackCAnalyzer(), set())
+    assert f.name == "g" and "x" not in f.macros
+    assert select(tmp_path, ["a.c"], analyzer.FallbackCAnalyzer(), {("a.c", "g")}) is None
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_rejected_artifacts_policy(project, keep, monkeypatch):
+    import dynamic.oracle
+
+    base, argv = project
+    source = base / "source/main.c"
+    # Keep real dual builds and force a mismatch only in candidate evaluation.
+    evaluate = dynamic.oracle.evaluate
+
+    def mismatch(builds, cases, expected, config):
+        rows = evaluate(builds, cases, expected, config)
+        row = rows[cases[0]["id"]]
+        row["normal"]["matches_reference"] = False
+        row["passed"] = False
+        return rows
+
+    monkeypatch.setattr(dynamic.oracle, "evaluate", mismatch)
+    result = controller.run(parse_args(argv + (["--keep-rejected-candidates"] if keep else [])))
+    root = Path(result["run_dir"])
+    attempt = root / "attempts/0001"
+    assert result["attempts"][0]["status"] == "REJECTED"
+    assert json.loads((attempt / "checks.json").read_text())["verdict"] == "REGRESSION"
+    for name in ("plan.json", "advice.json", "decision.json", "patch.diff"):
+        assert (attempt / name).stat().st_size > 0
+    for profile in ("normal", "instrumented"):
+        assert json.loads((attempt / profile / "build.json").read_text())["ok"]
+        assert (attempt / profile / "program").exists() is keep
+        assert (root / "best" / profile / "program").is_file()
+    assert (attempt / "source").exists() is keep
+    assert (root / "best/source/main.c").read_bytes() == source.read_bytes()
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_delegate_model_options(monkeypatch, keep):
+    import semantic_refine as cli
+
+    argv = ["--config", "a.yaml", "--mode", "llm", "--model", "test-model",
+            "--base-url", "https://example.invalid/v1"]
+    flag = "--keep-rejected-candidates"
+    args = parse_args(argv + ([flag] if keep else []))
+    monkeypatch.setattr(cli, "wsl_path", lambda path, distro: "/wsl/" + path)
+    monkeypatch.setattr(cli.subprocess, "call", lambda command: command)
+    command = cli.delegate(args)
+    assert command.count(flag) == int(keep)
+    assert "False" not in command and "True" not in command
+    assert command[command.index("--model") + 1] == "test-model"
+    assert command[command.index("--base-url") + 1] == "https://example.invalid/v1"
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_manifest_matches_model_request(project, monkeypatch, override):
+    import llm
+
+    _, argv = project
+    monkeypatch.setenv("LLM_MODEL", "env-model")
+    monkeypatch.setenv("LLM_BASE_URL", "https://env.invalid/v1")
+    seen = []
+    def capture(self, context, max_tokens):
+        seen.append((self.model, self.base_url))
+        return []
+    monkeypatch.setattr(llm.LLMProposer, "propose_semantic_renames", capture)
+    args = [*argv[:2], "--mode", "llm", *argv[6:]]
+    if override:
+        args.extend(["--model", "cli-model", "--base-url", "https://cli.invalid/v1"])
+    result = controller.run(parse_args(args))
+    manifest = json.loads((Path(result["run_dir"]) / "manifest.json").read_text())
+    prefix = "cli" if override else "env"
+    assert seen == [(prefix + "-model", f"https://{prefix}.invalid/v1")]
+    assert manifest["model"] == seen[0][0]
+
+
+@pytest.mark.parametrize("error,status", [(TimeoutError, "TIMEOUT"), (KeyboardInterrupt, "CANCELLED")])
+def test_interrupted_evaluation_deactivates_renames(project, monkeypatch, error, status):
+    base, argv = project
+
+    def interrupt(*args):
+        raise error()
+
+    monkeypatch.setattr(controller, "evaluate_frozen", interrupt)
+    result = controller.run(parse_args(argv))
+    root = Path(result["run_dir"])
+    assert result["status"] == status
+    assert result["metrics"]["renamed_symbols_count"] == 1
+    assert result["metrics"]["active_renamed_symbols_count"] == 0
+    assert result["metrics"]["reverted_to_baseline"] is True
+    assert json.loads((root / "accepted_renames.jsonl").read_text())["active_in_best"] is False
+    assert (root / "best/source/main.c").read_bytes() == (base / "source/main.c").read_bytes()
+    assert (root / "attempts/0001/instrumented/program").is_file()
+
+
+def test_comment_bytes_and_authorization():
+    from semantic.verify import verify_comment_edit
+
+    raw = b'#define N 1\r\n  int f(){\r\n    puts("x");\r\n    return N;\r\n  }\r\nint g(){return 2;}\r\n'
+    f = analyzer.FallbackCAnalyzer().analyze_file(raw, "f.c")[0]
+    plan = dict(operation="add_comments", file="f.c", function="f", line_count=4, source_hash=f.source_sha256)
+    advice = {"summary": "输出", "line_comments": [{"line": 2, "comment": "打印"}]}
+    out = operator.apply_function_comments(raw, f, plan, advice).new_source_bytes
+    assert "  /* 输出 */\r\n  int f(){\r\n    /* 打印 */\r\n    puts".encode() in out
+    assert verify_comment_edit(raw, out, f, advice)
+    for old, new in [(b'"x"', b'"y"'), (b"return N", b"return 0"), (b"N 1", b"N 2"),
+                     (b"return 2", b"return 3"), ("打印".encode(), b"other")]:
+        assert not verify_comment_edit(raw, out.replace(old, new), f, advice)
+    for text in ("*/", "/*", "//", "x\n", "\rx", "x\\ ", "\0", "x"*201):
+        with pytest.raises(ValueError):
+            operator.apply_function_comments(raw, f, plan, dict(advice, summary=text))
+    for line in (0, 5, True, 1.0):
+        with pytest.raises(ValueError):
+            operator.apply_function_comments(raw, f, plan, dict(advice, line_comments=[dict(line=line, comment="x")]))
+
+
+@pytest.mark.parametrize("case", ["normal", "line", "asan_line", "revert", "empty"])
+def test_comment_replay(project, case):
+    base, argv = project
+    src = base / "source/main.c"
+    if case == "line":
+        src.write_text(src.read_text() + "\nint line_no(void){return __LINE__;}\n")
+    elif case == "asan_line":
+        src.write_text(src.read_text() + "\n#ifdef __SANITIZE_ADDRESS__\nint z(void){return __LINE__;}\n#endif\n")
+    elif case == "revert":
+        src.write_text(src.read_text().replace("return 0;", "return n == 5;"))
+    advice = dict(summary="读取元素个数", line_comments=[dict(line=2, comment="解析参数")])
+    if case == "empty":
+        advice = dict(summary="", line_comments=[])
+    (base / "names.json").write_text(json.dumps({"main": advice}))
+    result = controller.run(parse_args(argv + ["--operations", "add_comments"]))
+    root = Path(result["run_dir"])
+    best = (root / "best/source/main.c").read_text()
+    metrics = result["metrics"]
+    assert result["status"] == ("EVAL_REGRESSED" if case == "revert" else "SEMANTIC_VALIDATED"), result
+    assert metrics["renamed_symbols_count"] == 0
+    assert metrics["commented_functions_count"] == int(case in ("normal", "revert"))
+    assert metrics["active_commented_functions_count"] == int(case == "normal")
+    if case == "normal":
+        assert "/* 读取元素个数 */\nint main" in best and "    /* 解析参数 */\n    int n" in best
+    else:
+        assert best == src.read_text()
+    if case in ("line", "asan_line"):
+        main = next(row for row in result["attempts"] if row["function"] == "main")
+        assert main["status"] == "REJECTED" and main["reason"] == "preprocessed code changed"
+        checks = json.loads((root / "attempts" / main["attempt"] / "checks.json").read_text())
+        assert checks["preprocessing"]["normal"]["unchanged"] is (case == "asan_line")
+        assert not checks["preprocessing"]["instrumented"]["unchanged"]
+    if case == "empty":
+        assert result["attempts"][0]["status"] == "SKIPPED"
+
+
+def test_comment_model_contract(monkeypatch):
+    import llm
+    from semantic.advisor import LLMAdvisor
+    monkeypatch.setenv("LLM_API_KEY", "mock")
+    advisor = LLMAdvisor({"repair": {"max_completion_tokens": 800}}, {})
+    monkeypatch.setattr("semantic.advisor.reserve_proposal", lambda *a: True)
+    good = dict(summary="返回常量", line_comments=[dict(line=4, comment="返回")])
+    plan = dict(function="f", operation="add_comments", file="hidden", line_count=5)
+    def fake(prompt, payload, max_tokens):
+        assert prompt == llm.SEMANTIC_COMMENT_PROMPT
+        assert "hidden" not in payload and "4: return 1;" in json.loads(payload)["source"]
+        return response
+    monkeypatch.setattr(advisor.proposer, "_chat_json", fake)
+    src = b"int f(){\n/* hidden\n hidden */\nreturn 1;\n}"
+    response = good
+    assert advisor.suggest(plan, src, 0) == good
+    for response in (None, dict(good, code="bad"), dict(good, summary="*/"), dict(good, summary="return 0;"),
+                     dict(good, line_comments=good["line_comments"] * 2), dict(good, summary="/tmp/file.c"),
+                     dict(good, line_comments=[dict(line=6, comment="x")])):
+        with pytest.raises(llm.SemanticModelError):
+            advisor.suggest(plan, src, 0)
+
+
+def test_comment_without_locals_and_unsafe_positions(tmp_path):
+    from semantic.referee import select
+
+    src = b"int f(){\n/* first\n second */\nreturn \\\n1;\n}\n"
+    (tmp_path / "a.c").write_bytes(src)
+    f, plan = select(tmp_path, ["a.c"], analyzer.FallbackCAnalyzer(), set(), operation="add_comments")
+    assert not f.symbols and plan["line_count"] == 6
+    for number in (3, 5):
+        advice = dict(summary="", line_comments=[dict(line=number, comment="note")])
+        with pytest.raises(ValueError):
+            operator.apply_function_comments(src, f, plan, advice)
+
+
+@pytest.mark.parametrize("definition,call", [
+    ("#define STR(x) #x", "STR(local_1)"),
+    ("#define CAT(a,b) a ## b", "CAT(prefix_,local_1)"),
+    ("#define CAT(a,b) a ## b", "CAT(local_1,_suffix)"),
+    ("#define STR(x) # x\n#define SHOW(y) STR(y)", "SHOW((local_1 + 1))"),
+])
+def test_macro_sensitive_arguments_are_not_renameable(definition, call):
+    raw = (definition + "\nint f(){int local_1=2;int local_2=3;use(" + call + ");return local_2;}").encode()
+    func = analyzer.FallbackCAnalyzer().analyze_file(raw, "f.c")[0]
+    assert [v.name for v in func.symbols.values()] == ["local_2"]
+    assert "local_1" in func.skipped_symbols
+
+
+def test_header_macro_sensitivity_crosses_wrappers(tmp_path):
+    from semantic.referee import select
+
+    (tmp_path / "m.h").write_bytes(b"#define JOIN(a,b) \\\r\n a ## b\r\n")
+    (tmp_path / "f.c").write_text('#define FIELD(x) JOIN(key_, x)\n'
+                                  'int f(){int n=1;return FIELD(n);}\n'
+                                  'int g(){int n=1;return n;}\n')
+    func, _ = select(tmp_path, ["f.c"], analyzer.FallbackCAnalyzer(), set())
+    assert func.name == "g"
+    assert select(tmp_path, ["f.c"], analyzer.FallbackCAnalyzer(), {("f.c", "g")}) is None
+
+
+@pytest.mark.parametrize("header,statement", [
+    ("#include <assert.h>", "assert(n > 0);"),
+    ("#define JOIN(x,y) x ## y\nint count = 9;", "if (JOIN(co,unt) == 0) return 5;"),
+    ("#define JOIN(x,y) x ## y\nint num = 9;", "if (JOIN(nu,m) == 0) return 5;"),
+])
+def test_preprocessor_rejects_hidden_name_changes(project, header, statement):
+    base, argv = project
+    source = base / "source/main.c"
+    text = source.read_text().replace("    return 0;", "    " + statement + "\n    return 0;")
+    if "int num" in header:
+        import re
+        text = re.sub(r"(?<!\\)\bn\b", "num", text)
+    (source.parent / "helpers.h").write_text(header + "\n")
+    source.write_text('#include "helpers.h"\n' + text)
+    result = controller.run(parse_args(argv))
+    root = Path(result["run_dir"])
+    assert result["attempts"][0]["reason"] == "preprocessed code changed"
+    assert (root / "best/source/main.c").read_bytes() == source.read_bytes()
+    assert not (root / "attempts/0001/normal/program").exists()

@@ -8,10 +8,16 @@ from build_utils import write_json_atomic
 
 def finish(root, result, elapsed, usage):
     counts = Counter(row["status"] for row in result["attempts"])
-    metrics = dict(attempted_functions=sum(counts.values()), accepted_attempts=counts["ACCEPTED"],
+    reverted = bool(result.get("reverted_to_baseline"))
+    renamed = sum(len(row.get("renames", [])) for row in result["attempts"])
+    commented = sum(bool(row.get("comments")) for row in result["attempts"])
+    metrics = dict(commented_functions_count=commented,
+                   active_commented_functions_count=0 if reverted else commented,
+                   attempted_functions=sum(counts.values()), accepted_attempts=counts["ACCEPTED"],
                    rejected_attempts=counts["REJECTED"], skipped_attempts=counts["SKIPPED"],
                    model_error_attempts=counts["MODEL_ERROR"],
-                   renamed_symbols_count=sum(len(row.get("renames", [])) for row in result["attempts"]),
+                   renamed_symbols_count=renamed, active_renamed_symbols_count=0 if reverted else renamed,
+                   reverted_to_baseline=reverted,
                    eval_regressed_reverts=int(result["status"] == "EVAL_REGRESSED"),
                    elapsed_seconds=elapsed, llm_usage=usage)
     result["metrics"] = metrics
@@ -20,13 +26,15 @@ def finish(root, result, elapsed, usage):
             '<style>body{max-width:1080px;margin:auto;font:16px system-ui}pre{white-space:pre-wrap;'
             'overflow-wrap:anywhere;background:#eff4f8;padding:1em}</style>',
             f'<h1>{escape(result["status"])}</h1><p>{escape(result["reason"])}</p>',
-            '<p>仅验证已执行的用例。以下记录包含最终回退前的尝试。</p>',
+            ('<p style="background:#fff3cd;padding:1em"><strong>最终已回退至基线快照。'
+             '以下改名或注释均未保留在 best/source 中。</strong></p>' if reverted else ''),
+            '<p>验证范围仅限已执行的用例。</p>',
             '<pre>' + escape(json.dumps(metrics, indent=2)) + '</pre>']
     with (root / "accepted_renames.jsonl").open("w", encoding="utf-8") as log:
         for row in result["attempts"]:
             for rename in row.get("renames", []):
                 log.write(json.dumps(dict(rename, file=row["file"], function=row["function"],
-                                          attempt=row["attempt"]), ensure_ascii=False) + "\n")
+                                          attempt=row["attempt"], active_in_best=not reverted), ensure_ascii=False) + "\n")
             diff = root / "attempts" / row["attempt"] / "patch.diff"
             html.append('<h2>' + escape(f'{row["attempt"]} {row["file"]} · {row["function"]}') + '</h2>')
             html.append('<pre>' + escape(json.dumps(row, ensure_ascii=False, indent=2)) + '</pre>')

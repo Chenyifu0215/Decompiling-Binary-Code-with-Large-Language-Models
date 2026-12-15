@@ -14,9 +14,13 @@ def parse_args(argv=None):
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--dynamic-run")
     inputs.add_argument("--config")
-    parser.add_argument("--operations", choices=["rename_local"], default="rename_local")
+    parser.add_argument("--operations", choices=["rename_local", "add_comments"], default="rename_local")
     parser.add_argument("--analyzer", choices=["auto", "fallback", "clang"], default="fallback")
     parser.add_argument("--mode", choices=["replay", "llm"], required=True)
+    parser.add_argument("--model", help="LLM 模型名，优先于 LLM_MODEL")
+    parser.add_argument("--base-url", help="LLM 服务地址，优先于 LLM_BASE_URL")
+    parser.add_argument("--keep-rejected-candidates", action="store_true",
+                        help="保留未采纳候选的源码与二进制文件，默认仅保留审计记录")
     parser.add_argument("--replay-file")
     parser.add_argument("--evaluation-manifest")
     parser.add_argument("--output", default="ignore/semantic")
@@ -40,9 +44,14 @@ def delegate(args):
     for key, value in vars(args).items():
         if value is None or key.startswith("wsl_"):
             continue
+        flag = "--" + key.replace("_", "-")
+        if isinstance(value, bool):
+            if value:
+                command.append(flag)
+            continue
         if key in ("dynamic_run", "config", "evaluation_manifest", "output", "replay_file", "result_file"):
             value = wsl_path(value, distro)
-        command.extend(["--" + key.replace("_", "-"), str(value)])
+        command.extend([flag, str(value)])
     return subprocess.call(command)
 
 

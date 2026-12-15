@@ -12,7 +12,7 @@
   6. 规则链：冲突 / 未声明 / 参数数 / 位运算
   7. 静态修复（orchestrator，--no-prepare，保留前面修复）
   8. 最终编译与原型门禁
-  9. 可选链接门禁与动态修复
+  9. 可选链接门禁、动态修复和语义优化
 
 Ghidra 目录未显式给出时自动探测；探测不到才跳过跳转表/签名/类型。
 最终编译及启用的门禁全部通过时退出码为 0。动态修复独立使用 YAML 指定的工程和参考程序。
@@ -216,7 +216,7 @@ class StageRecorder:
         self.proposer = str(proposer)
         self.stages = []
         self.final = {"compile_ok": None, "compile_error_count": None, "proto_ok": None,
-                      "link_ok": None, "dynamic_ok": None, "overall_ok": False}
+                      "link_ok": None, "dynamic_ok": None, "semantic_ok": None, "overall_ok": False}
 
     def record(self, name, *, status, returncode=0, elapsed_seconds=0.0, detail=None):
         entry = {
@@ -288,6 +288,46 @@ def build_dynamic_repair_cmd(python_exe, script_dir, config_path, *,
         cmd += ["--evaluation-manifest", str(Path(evaluation_manifest).resolve())]
     if result_file:
         cmd += ["--result-file", str(Path(result_file).resolve())]
+    return cmd
+
+
+def build_semantic_refine_cmd(
+    python_exe,
+    script_dir,
+    dynamic_run_dir,
+    *,
+    mode="llm",
+    operations="rename_local",
+    replay_file=None,
+    evaluation_manifest=None,
+    output_dir=None,
+    result_file=None,
+    model=None,
+    base_url=None,
+):
+    """构造 semantic_refine.py 命令行（与 build_dynamic_repair_cmd 保持一致风格）。"""
+    cmd = [
+        python_exe,
+        Path(script_dir) / "semantic_refine.py",
+        "--dynamic-run",
+        str(Path(dynamic_run_dir).resolve()),
+        "--operations",
+        str(operations),
+        "--mode",
+        str(mode),
+    ]
+    if replay_file:
+        cmd += ["--replay-file", str(Path(replay_file).resolve())]
+    if evaluation_manifest:
+        cmd += ["--evaluation-manifest", str(Path(evaluation_manifest).resolve())]
+    if output_dir:
+        cmd += ["--output", str(Path(output_dir).resolve())]
+    if result_file:
+        cmd += ["--result-file", str(Path(result_file).resolve())]
+    if model:
+        cmd += ["--model", str(model)]
+    if base_url:
+        cmd += ["--base-url", str(base_url)]
     return cmd
 
 
@@ -374,11 +414,24 @@ def _parse_args():
     ap.add_argument("--dynamic-config", default=None,
                     help="编译/链接通过后衔接 dynamic_repair.py 的 YAML 配置路径")
     ap.add_argument("--dynamic-eval-manifest", default=None)
+    ap.add_argument("--run-semantic-refine", action="store_true", help="动态修复通过后执行语义优化")
+    ap.add_argument("--semantic-mode", choices=["llm", "replay"], default="llm")
+    ap.add_argument("--semantic-operations", choices=["rename_local", "add_comments"], default="rename_local")
+    ap.add_argument("--semantic-replay-file")
+    ap.add_argument("--semantic-eval-manifest")
+    ap.add_argument("--semantic-output")
     ap.add_argument("--summary-report", default=None,
                     help="统一流水线摘要 JSON 路径（默认 <build_dir>/pipeline_summary.json）")
     args = ap.parse_args()
     if args.dynamic_eval_manifest and not args.dynamic_config:
         ap.error("--dynamic-eval-manifest requires --dynamic-config")
+    if args.run_semantic_refine:
+        if not args.dynamic_config:
+            ap.error("--run-semantic-refine requires --dynamic-config")
+        if args.semantic_mode == "replay" and not args.semantic_replay_file:
+            ap.error("--semantic-mode replay requires --semantic-replay-file")
+        if args.semantic_mode != "replay" and args.semantic_replay_file:
+            ap.error("--semantic-replay-file requires --semantic-mode replay")
     if args.cost_saving:
         args.signature_wave_size = args.signature_wave_size or 40
         args.type_wave_size = args.type_wave_size or 40
@@ -415,6 +468,8 @@ def _print_plan(args, ghidra_dir):
         plan.append("链接门禁")
     if args.dynamic_config:
         plan.append("动态修复")
+    if args.run_semantic_refine:
+        plan.append("语义优化")
     print("[一键修复] 修复链: " + " -> ".join(plan), flush=True)
     if ghidra_dir:
         print("[一键修复] Ghidra: %s" % ghidra_dir, flush=True)
@@ -711,6 +766,46 @@ def _dynamic_result_path(build_dir, config_path):
     return sibling if source == build_dir else default
 
 
+def _handoff_version(path):
+    try:
+        stat = path.stat()
+        return stat.st_ino, stat.st_mtime_ns, stat.st_size
+    except OSError:
+        return None
+
+
+def _semantic_gate(args, build_dir, recorder, result_path, previous):
+    recorder.final["semantic_ok"] = False
+    try:
+        if previous == _handoff_version(result_path):
+            raise ValueError("missing or stale dynamic result")
+        data = json.loads(result_path.read_text(encoding="utf-8"))
+        run_dir = data.get("run_dir") if isinstance(data, dict) else None
+        if not isinstance(run_dir, str) or not run_dir.strip():
+            raise ValueError("missing dynamic run_dir")
+        if os.name == "nt" and run_dir.startswith("/"):
+            run_dir = subprocess.check_output(["wsl.exe", "--exec", "wslpath", "-w", run_dir],
+                                              text=True, encoding="utf-8").strip()
+        if not Path(run_dir).is_absolute() or not Path(run_dir).is_dir():
+            raise ValueError("invalid dynamic run_dir")
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        recorder.record("语义优化", status="failed", returncode=2, detail=str(exc))
+        return False
+
+    # Nested snapshots would be picked up by the next dynamic source scan.
+    output = build_dir / "semantic_runs"
+    if result_path.parent != build_dir:
+        output = build_dir.with_name(build_dir.name + ".semantic_runs")
+    target = build_dir / "semantic_result.json"
+    recorder.final["semantic_result_file"] = str(target)
+    cmd = build_semantic_refine_cmd(
+        PYTHON, SCRIPT_DIR, run_dir, mode=args.semantic_mode, operations=args.semantic_operations,
+        replay_file=args.semantic_replay_file, evaluation_manifest=args.semantic_eval_manifest,
+        output_dir=args.semantic_output or output, result_file=target, model=args.model, base_url=args.base_url)
+    recorder.final["semantic_ok"] = recorder.step("语义优化", cmd) == 0
+    return recorder.final["semantic_ok"]
+
+
 def _final_gates(args, binary, decomp_dir, build_dir, recorder):
     start = time.monotonic()
     code = None
@@ -761,11 +856,17 @@ def _final_gates(args, binary, decomp_dir, build_dir, recorder):
                                        result_file=result_path)
         recorder.final["dynamic_result_file"] = str(result_path)
         recorder.final["dynamic_config"] = str(Path(args.dynamic_config).resolve())
+        previous = _handoff_version(result_path)
         passed = recorder.step("动态修复", cmd) == 0
         recorder.final["dynamic_ok"] = passed
     else:
         recorder.record("动态修复", status="skipped", returncode=None,
                         detail="upstream failed" if args.dynamic_config else "disabled")
+    if args.run_semantic_refine and passed:
+        passed = _semantic_gate(args, build_dir, recorder, result_path, previous)
+    else:
+        recorder.record("语义优化", status="skipped", returncode=None,
+                        detail="upstream failed" if args.run_semantic_refine else "disabled")
     recorder.final["overall_ok"] = passed
     return 0 if passed else 1
 
@@ -786,11 +887,20 @@ def main():
 
     summary = Path(args.summary_report).absolute() if args.summary_report else build_dir / "pipeline_summary.json"
     protected = [binary, args.map, args.sigs, args.dynamic_config, args.dynamic_eval_manifest,
+                 args.semantic_eval_manifest, args.semantic_replay_file, build_dir / "semantic_result.json",
                  build_dir / "dynamic_result.json", build_dir / "proto_check_final.json"]
     if args.dynamic_config:
         protected.append(build_dir.with_name(build_dir.name + ".dynamic_result.json"))
     if args.run_link_stage:
         protected.extend([build_dir / "link_report.json", build_dir / (args.link_out_exe or "rebuilt_stub.exe")])
+    if args.run_semantic_refine:
+        outputs = {(build_dir / "semantic_result.json").resolve(),
+                   _dynamic_result_path(build_dir, args.dynamic_config).resolve()}
+        inputs = (binary, args.dynamic_config, args.dynamic_eval_manifest, args.semantic_eval_manifest,
+                  args.semantic_replay_file, args.map, args.sigs)
+        if outputs.intersection(Path(path).resolve() for path in inputs if path):
+            print("流水线结果路径与输入冲突", file=sys.stderr)
+            return 1
     if summary.is_dir() or summary.resolve() in {Path(path).resolve() for path in protected if path}:
         print("摘要路径与输入或动态结果冲突", file=sys.stderr)
         return 1

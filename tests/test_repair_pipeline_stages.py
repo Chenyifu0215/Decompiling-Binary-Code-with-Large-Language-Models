@@ -131,3 +131,88 @@ def test_static_build_as_runtime_source_keeps_result_outside_source(pipeline, tm
     assert result == tmp_path / "build.dynamic_result.json"
     assert json.loads(result.read_text())["status"] == "TEST_VALIDATED"
     assert not (build / "dynamic_result.json").exists()
+
+
+@pytest.mark.parametrize("case", ["disabled", "dynamic_failure", "missing", "stale", "invalid", "ok", "failed", "sibling"])
+def test_semantic_stage(pipeline, tmp_path, monkeypatch, case):
+    argv, build = pipeline
+    config = tmp_path / "dyn.yaml"
+    if case == "sibling":
+        config.write_text("schema_version: 1\ntarget:\n  source_dir: build\n")
+    argv += ["--no-proto-gate", "--dynamic-config", str(config)]
+    if case != "disabled":
+        argv += ["--run-semantic-refine", "--semantic-mode", "replay", "--semantic-operations", "add_comments",
+                 "--semantic-replay-file", "names.json", "--semantic-eval-manifest", "eval.json",
+                 "--model", "test", "--base-url", "https://example.invalid/v1"]
+    if case == "stale":
+        (build / "dynamic_result.json").write_text(json.dumps(dict(run_dir=str(tmp_path))))
+    calls = []
+
+    def step(name, cmd):
+        script = Path(cmd[1]).stem
+        calls.append(script)
+        if script == "dynamic_repair":
+            if case not in ("missing", "stale"):
+                data = [] if case == "invalid" else dict(run_dir=str(tmp_path))
+                Path(cmd[cmd.index("--result-file")+1]).write_text(json.dumps(data))
+            return int(case == "dynamic_failure")
+        assert script == "semantic_refine"
+        for key, value in [("--dynamic-run", tmp_path), ("--model", "test"), ("--operations", "add_comments"),
+                           ("--base-url", "https://example.invalid/v1"), ("--mode", "replay"),
+                           ("--replay-file", Path("names.json").resolve()), ("--result-file", build / "semantic_result.json"),
+                           ("--evaluation-manifest", Path("eval.json").resolve())]:
+            assert cmd[cmd.index(key)+1] == str(value)
+        return int(case == "failed")
+
+    monkeypatch.setattr(rp, "run_step", step)
+    success = case in ("ok", "disabled", "sibling")
+    assert rp.main() == int(not success)
+    report = json.loads((build / "pipeline_summary.json").read_text())
+    assert report["final"]["overall_ok"] is success
+    skipped = case in ("disabled", "dynamic_failure")
+    assert report["final"]["semantic_ok"] is (None if skipped else success)
+    assert (report["stages"][-1]["status"] == "skipped") == skipped
+    assert ("semantic_refine" in calls) == (case in ("ok", "failed", "sibling"))
+
+
+def test_semantic_requires_dynamic_and_protects_result(pipeline):
+    argv, build = pipeline
+    argv.append("--run-semantic-refine")
+    with pytest.raises(SystemExit):
+        rp.main()
+    argv += ["--dynamic-config", "cfg.yaml", "--semantic-mode", "replay"]
+    with pytest.raises(SystemExit):
+        rp.main()
+    dst = build / "semantic_result.json"
+    dst.write_text("original")
+    argv += ["--semantic-replay-file", "names.json", "--summary-report", str(dst)]
+    assert rp.main() == 1
+    assert dst.read_text() == "original"
+
+
+def test_dynamic_to_comment_cli_handoff(pipeline, tmp_path):
+    """Exercise both real child CLIs, including compilation and independent tests."""
+    import platform
+    import shutil
+    import subprocess
+
+    if sys.platform != "linux" or platform.machine() not in ("x86_64", "amd64") or not shutil.which("gcc"):
+        pytest.skip("requires Linux x86-64 and GCC")
+    argv, build = pipeline
+    demo = tmp_path / "demo"
+    shutil.copytree(Path(__file__).parent / "dynamic_cases", demo)
+    subprocess.run(["gcc", "-O1", str(demo / "reference.c"), "-o", str(demo / "reference")], check=True)
+    replay = demo / "comments.json"
+    replay.write_text(json.dumps({"main": {"summary": "输出末尾元素", "line_comments": []}}))
+    argv += ["--no-proto-gate", "--dynamic-config", str(demo / "config.yaml"),
+             "--run-semantic-refine", "--semantic-mode", "replay", "--semantic-operations", "add_comments",
+             "--semantic-replay-file", str(replay), "--semantic-eval-manifest", str(demo / "evaluation.json")]
+    assert rp.main() == 0
+    final = json.loads((build / "pipeline_summary.json").read_text())["final"]
+    assert final["overall_ok"] and final["dynamic_ok"] and final["semantic_ok"]
+    result = json.loads(Path(final["semantic_result_file"]).read_text())
+    assert result["status"] == "SEMANTIC_VALIDATED"
+    assert result["metrics"]["active_commented_functions_count"] == 1
+    run = Path(result["run_dir"])
+    assert run.parent == build / "semantic_runs"
+    assert "/* 输出末尾元素 */" in (run / "best/source/main.c").read_text()

@@ -81,82 +81,146 @@ class SymbolAnalyzer(Protocol):
         ...
 
 
-def mask_noncode_bytes(raw: bytes) -> Tuple[bytes, Set[str]]:
-    """把注释、字符串、字符字面量、预处理指令替换为空格，严格保留原字节长度与换行。
-
-    同时提取文件内 #define 宏名集合，用于后续冲突校验。
-    """
-    out = bytearray(raw)
-    n = len(raw)
+def _noncode_spans(raw: bytes):
+    """Yield (start, end, is_literal) so comment delimiters inside strings stay intact."""
     i = 0
-    macros: Set[str] = set()
-
-    # Include macro dependencies: expansion may refer to an otherwise invisible local.
-    for m in re.finditer(rb"(?m)^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)", raw):
-        macros.add(m.group(1).decode("ascii", errors="ignore"))
-
-    while i < n:
-        ch = raw[i]
-        nxt = raw[i + 1] if i + 1 < n else 0
-        # 单行注释 //
-        if ch == 47 and nxt == 47:
-            out[i] = out[i + 1] = 32
+    while i < len(raw):
+        start = i
+        if raw.startswith(b"//", i):
             i += 2
-            while i < n and raw[i] not in (10, 13):
-                out[i] = 32
+            while i < len(raw):
+                if raw[i] in (10, 13):
+                    if raw[i - 1] != 92:
+                        break
+                    if raw.startswith(b"\r\n", i):
+                        i += 1
                 i += 1
-        # 多行注释 /* ... */
-        elif ch == 47 and nxt == 42:
-            out[i] = out[i + 1] = 32
-            i += 2
-            while i < n:
-                if raw[i] == 42 and i + 1 < n and raw[i + 1] == 47:
-                    out[i] = out[i + 1] = 32
-                    i += 2
-                    break
-                if raw[i] not in (10, 13):
-                    out[i] = 32
-                i += 1
-        # 字符串或字符字面量
-        elif ch in (34, 39):
-            quote = ch
-            out[i] = 32
+            yield start, i, False
+        elif raw.startswith(b"/*", i):
+            end = raw.find(b"*/", i + 2)
+            i = len(raw) if end < 0 else end + 2
+            yield start, i, False
+        elif raw[i] in (34, 39):
             i += 1
-            while i < n:
+            while i < len(raw):
                 cur = raw[i]
-                if cur == 92:  # 反斜杠转义
-                    if cur not in (10, 13):
-                        out[i] = 32
-                    if i + 1 < n and raw[i + 1] not in (10, 13):
-                        out[i + 1] = 32
-                    i += 2
-                elif cur == quote:
-                    out[i] = 32
-                    i += 1
+                i += 1
+                if cur == 92:
+                    i = min(i + 1, len(raw))
+                elif cur == raw[start]:
                     break
-                else:
-                    if cur not in (10, 13):
-                        out[i] = 32
-                    i += 1
+            yield start, i, True
         else:
             i += 1
 
-    # 屏蔽预处理器指令行（支持反斜杠续行）
-    pos = 0
-    continuation = False
-    for line in bytes(out).splitlines(keepends=True):
-        stripped = line.lstrip(b" \t")
-        if continuation or stripped.startswith(b"#"):
-            if continuation or re.match(rb"#\s*define\b", stripped):
-                macros.update(token[0].decode() for token in _IDENT_RE.finditer(line))
-            for k in range(len(line)):
-                if line[k] not in (10, 13):
-                    out[pos + k] = 32
-            body = line.rstrip(b"\r\n").rstrip(b" \t")
-            continuation = body.endswith(b"\\")
-        pos += len(line)
 
+def strip_comments(raw: bytes) -> bytes:
+    """Compact comments for the model without joining adjacent tokens."""
+    out = bytearray()
+    pos = 0
+    for start, end, literal in _noncode_spans(raw):
+        if not literal:
+            out.extend(raw[pos:start])
+            out.extend(b" ")
+            pos = end
+    out.extend(raw[pos:])
+    return bytes(out)
+
+
+_DEFINE = re.compile(rb"[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(?:\(([^)]*)\))?(.*)")
+
+
+def mask_noncode_bytes(raw: bytes, *, dependencies=None, sensitive=None) -> Tuple[bytes, Set[str]]:
+    """Mask non-code at fixed byte offsets. Only actual macro names enter macros."""
+    out = bytearray(raw)
+    for start, end, _ in _noncode_spans(raw):
+        out[start:end] = re.sub(rb"[^\r\n]", b" ", raw[start:end])
+    macros = set()
+    pos = 0
+    directive = bytearray()
+    for line in bytes(out).splitlines(keepends=True):
+        end = pos + len(line)
+        if directive or line.lstrip().startswith(b"#"):
+            body = line.rstrip(b"\r\n")
+            out[pos:pos + len(body)] = b" " * len(body)
+            if raw[pos:end].rstrip(b"\r\n").rstrip(b" \t").endswith(b"\\"):
+                directive.extend(body.rstrip(b" \t")[:-1])
+            else:
+                directive.extend(body)
+                match = _DEFINE.match(directive)
+                if match:
+                    name = match[1].decode()
+                    macros.add(name)
+                    if sensitive is not None and (b"#" in match[3] or b"%:" in match[3]):
+                        sensitive.add(name)
+                    if dependencies is not None:
+                        params = set(_IDENT_RE.findall(match[2] or b""))
+                        free = set(_IDENT_RE.findall(match[3])) - params
+                        if free:
+                            dependencies.setdefault(name, set()).update(t.decode() for t in free)
+                directive.clear()
+        pos = end
     return bytes(out), macros
+
+
+def sensitive_wrappers(sensitive, dependencies):
+    """Propagate stringification/pasting through aliases and forwarding macros."""
+    wrappers = set(sensitive)
+    pending = list(sensitive)
+    callers = {}
+    for macro, refs in dependencies.items():
+        for ref in refs:
+            callers.setdefault(ref, set()).add(macro)
+    while pending:
+        for caller in callers.get(pending.pop(), ()):
+            if caller not in wrappers:
+                pending.append(caller)
+                wrappers.add(caller)
+    return wrappers
+
+
+def _macro_arguments(masked, span, sensitive):
+    """Conservatively protect identifiers in the entire argument list, including nested expressions."""
+    if not sensitive:
+        return
+    depth = 0
+    for match in re.finditer(rb"[A-Za-z_]\w*\s*\(|[A-Za-z_]\w*|[()]", masked[span.start:span.end]):
+        token = match[0]
+        if token.endswith(b"("):
+            name = token[:-1].rstrip().decode()
+            if depth:
+                if name:
+                    yield name
+                depth += 1
+            elif name in sensitive:
+                depth = 1
+        elif depth:
+            if token == b")":
+                depth -= 1
+            else:
+                yield token.decode()
+
+
+def protect_macro_references(func, masked, dependencies, sensitive):
+    """Only expansions used in this function can capture a local or its new name."""
+    if not dependencies and not sensitive:
+        return
+    span = func.func_span
+    pending = {m[0].decode() for m in _IDENT_RE.finditer(masked, span.start, span.end)}
+    captured = set(_macro_arguments(masked, span, sensitive))
+    while pending:
+        name = pending.pop()
+        for ref in dependencies.get(name, ()):
+            if ref not in captured:
+                captured.add(ref)
+                pending.add(ref)
+    if not captured:
+        return
+    func.visible_identifiers = func.visible_identifiers | captured
+    for key, symbol in list(func.symbols.items()):
+        if symbol.name in captured:
+            func.skipped_symbols[symbol.name] = "macro_expansion_reference"
+            del func.symbols[key]
 
 
 def _prev_nonspace_bytes(masked: bytes, idx: int) -> bytes:
@@ -196,9 +260,11 @@ class FallbackCAnalyzer:
         compile_args: Optional[List[str]] = None,
     ) -> List[FunctionAnalysis]:
         source_sha = hashlib.sha256(source_bytes).hexdigest()
-        masked, macros = mask_noncode_bytes(source_bytes)
+        dependencies = {}
+        sensitive = set()
+        masked, macros = mask_noncode_bytes(source_bytes, dependencies=dependencies, sensitive=sensitive)
+        sensitive = sensitive_wrappers(sensitive, dependencies)
         file_idents = {m.group(0).decode("ascii") for m in _IDENT_RE.finditer(masked)}
-        spliced = re.search(rb"\\\r?\n", source_bytes)
         results: List[FunctionAnalysis] = []
 
         for func_name, header_start, param_bytes, body_start, body_end in self._find_functions(masked):
@@ -217,11 +283,12 @@ class FallbackCAnalyzer:
             )
             # Line splicing, local directives and inline assembly defeat lexical binding.
             raw_body = source_bytes[body_start:body_end]
-            if (spliced or re.search(rb"(?m)^\s*#", raw_body)
+            if (re.search(rb"\\\r?\n", raw_body) or re.search(rb"(?m)^\s*#", raw_body)
                     or re.search(rb"\b(?:asm|__asm__|__asm)\b|[^\x00-\x7f]", masked[body_start:body_end])):
                 for binding in analysis.symbols.values():
                     analysis.skipped_symbols[binding.name] = "unsupported_preprocessing_or_assembly"
                 analysis.symbols.clear()
+            protect_macro_references(analysis, masked, dependencies, sensitive)
             results.append(analysis)
         return results
 

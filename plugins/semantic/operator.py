@@ -151,3 +151,91 @@ def apply_local_renames(
         applied_renames=audit_log,
         alpha_equivalent=True,
     )
+
+
+@dataclass
+class CommentEditResult:
+    new_source_bytes: bytes
+    applied_comments: list
+
+
+def validate_comment_text(text):
+    if not isinstance(text, str) or not text.strip() or len(text) > 200 or not text.isprintable():
+        raise ValueError("expected 1-200 printable characters")
+    text = text.strip()
+    if (any(token in text for token in ("/*", "*/", "//", "\x60\x60\x60", "diff --git", "@@", "??/"))
+            or text.endswith("\\") or re.search(r"[;{}]|^#|(?:^|\s)(?:\w:)?[/\\]|[\w.][/\\][\w.]", text)):
+        raise ValueError("unsafe comment or non-prose content")
+    return text
+
+
+def validate_comment_advice(advice, line_count):
+    if not isinstance(advice, dict) or set(advice) != {"summary", "line_comments"}:
+        raise ValueError("expected summary and line_comments only")
+    summary = advice["summary"]
+    if summary != "":
+        summary = validate_comment_text(summary)
+    items = advice["line_comments"]
+    if not isinstance(items, list) or len(items) > 8:
+        raise ValueError("expected at most eight line comments")
+    comments = {}
+    for item in items:
+        if not isinstance(item, dict) or set(item) != {"line", "comment"}:
+            raise ValueError("expected line and comment only")
+        number = item["line"]
+        if type(number) is not int or not 1 <= number <= line_count or number in comments:
+            raise ValueError("duplicate or invalid line number")
+        comments[number] = validate_comment_text(item["comment"])
+    return {"summary": summary, "line_comments": [dict(line=k, comment=v) for k, v in sorted(comments.items())]}
+
+
+def comment_insertions(original, func, advice):
+    """Return only complete, stand-alone block comments at original byte offsets."""
+    from .analyzer import _noncode_spans
+
+    start, end = func.func_span.start, func.func_span.end
+    first = original.rfind(b"\n", 0, start) + 1
+    if original[first:start].strip(b" \t"):
+        raise ValueError("function does not begin on its own line")
+    lines = original[first:end].splitlines(keepends=True)
+    advice = validate_comment_advice(advice, len(lines))
+    records = list(advice["line_comments"])
+    if advice["summary"]:
+        records.insert(0, dict(line=0, comment=advice["summary"]))
+    if not records:
+        raise ValueError("empty comment edit")
+    offsets = [first]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+    positions = {offsets[max(0, item["line"] - 1)] for item in records}
+    for left, right, _ in _noncode_spans(original):
+        if any(left < pos < right for pos in positions):
+            raise ValueError("insertion inside literal or comment")
+    newline = b"\r\n" if b"\r\n" in original else b"\n"
+    edits = []
+    for item in records:
+        index = max(0, item["line"] - 1)
+        line, pos = lines[index], offsets[index]
+        if (not line.strip() or line.lstrip().startswith(b"#")
+                or original[:pos].rstrip(b"\r\n \t").endswith(b"\\")):
+            raise ValueError("unsafe insertion at directive, blank or continued line")
+        indent = re.match(rb"[ \t]*", line)[0]
+        block = indent + b"/* " + item["comment"].encode("utf-8") + b" */" + newline
+        edits.append((pos, block, item))
+    return edits
+
+
+def apply_function_comments(source_bytes, func, plan, advice):
+    if hashlib.sha256(source_bytes).hexdigest() != func.source_sha256 or plan.get("source_hash") != func.source_sha256:
+        raise ValueError("source_hash_mismatch")
+    if (plan.get("operation") != "add_comments" or plan.get("function") != func.name
+            or plan.get("file", func.file_path) != func.file_path):
+        raise ValueError("comment plan mismatch")
+    line_count = len(source_bytes[func.func_span.start:func.func_span.end].splitlines())
+    if plan.get("line_count", line_count) != line_count:
+        raise ValueError("comment plan line count mismatch")
+    edits = comment_insertions(source_bytes, func, advice)
+    output = bytearray(source_bytes)
+    for pos, block, _ in reversed(edits):
+        output[pos:pos] = block
+    return CommentEditResult(bytes(output), [item for _, _, item in edits])

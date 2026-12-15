@@ -110,7 +110,7 @@ def verify_semantic_candidate(
 
     return {
         "verdict": "ACCEPTED_DEV",
-        "reason": "alpha-equivalent, dual-build green, zero dev-case regression",
+        "reason": "dual-build green, zero dev-case regression",
         "builds": builds,
         "cases": candidate_results,
         "proto": proto_res,
@@ -141,3 +141,87 @@ def verify_local_edit(original, candidate, func, suggestions):
             return False
         old_pos, new_pos = right, offset + len(name)
     return bool(spans) and original[old_pos:] == candidate[new_pos:]
+
+
+def verify_comment_edit(original, candidate, func, advice):
+    """Reverse only the authorized insertions, including their indentation and EOL."""
+    from .analyzer import mask_noncode_bytes
+    from .operator import comment_insertions
+
+    try:
+        edits = comment_insertions(original, func, advice)
+    except ValueError:
+        return False
+    restored = bytearray(candidate)
+    offset = 0
+    for pos, block, _ in edits:
+        if not candidate.startswith(block, pos + offset):
+            return False
+        del restored[pos:pos + len(block)]
+        offset += len(block)
+    if restored != original:
+        return False
+    before = mask_noncode_bytes(original)[0]
+    after = mask_noncode_bytes(candidate)[0]
+    return before.split() == after.split()
+
+
+def _expanded_rename_matches(before, after, function, renames):
+    """Undo only whole identifiers in this function, preserving literals and pasted names."""
+    from .analyzer import FallbackCAnalyzer, mask_noncode_bytes, _IDENT_RE, _prev_nonspace_bytes
+
+    reverse = {item["new_name"].encode(): item["old_name"].encode() for item in renames}
+    old_names = set(reverse.values())
+    masked, _ = mask_noncode_bytes(after)
+    matches = [(left, right) for name, _, _, left, right in FallbackCAnalyzer()._find_functions(masked)
+               if name == function]
+    if not matches:
+        # The function may be compiled out in one profile.
+        return before == after
+    if len(matches) != 1:
+        return False
+    left, right = matches[0]
+    restored = bytearray()
+    cursor = 0
+    for token in _IDENT_RE.finditer(masked, left, right):
+        if token[0] not in reverse and token[0] not in old_names:
+            continue
+        if _prev_nonspace_bytes(masked, token.start()) in (b".", b"->"):
+            continue
+        # A macro can synthesize a reference to the old local, e.g. JOIN(local_, 1).
+        if token[0] in old_names:
+            return False
+        restored.extend(after[cursor:token.start()])
+        restored.extend(reverse[token[0]])
+        cursor = token.end()
+    restored.extend(after[cursor:])
+    return restored == before
+
+
+def check_preprocessed(before, after, func, config, builds, renames=None):
+    """Check actual macro expansion (including __LINE__) before accepting comments."""
+    import hashlib
+    from dynamic.runner import run_process, remaining_timeout, decode
+
+    build = config["build"]
+    checks = {}
+    for profile in ("normal", "instrumented"):
+        # Reuse the exact flags that built this run's baseline, including forced headers.
+        compile_args = builds[profile]["argv"]
+        first_unit = compile_args.index("./" + build["sources"][0])
+        argv = compile_args[:first_unit] + ["-E", "-P", "./" + func.file_path]
+        outputs = []
+        for directory in (before, after):
+            timeout = remaining_timeout(config, build["timeout_seconds"])
+            result = run_process(argv, directory, timeout, 32 * 1024 * 1024)
+            if result["state"] != "exited" or result["exit_code"] != 0:
+                raise ValueError(f"{profile} preprocessing failed or exceeded limits")
+            lines = decode(result["stdout"]).splitlines()
+            content = b"\n".join(line for line in lines if line.strip())
+            outputs.append(content)
+        hashes = [hashlib.sha256(data).hexdigest() for data in outputs]
+        check = dict(before=hashes[0], after=hashes[1], unchanged=hashes[0] == hashes[1])
+        if renames:
+            check["equivalent"] = _expanded_rename_matches(*outputs, func.name, renames)
+        checks[profile] = check
+    return checks

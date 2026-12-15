@@ -19,13 +19,14 @@ from proto_check import InputError
 from .advisor import BudgetExhausted, LLMAdvisor, ReplayAdvisor
 from .analyzer import make_analyzer
 from .config import settings
-from .operator import apply_local_renames
+from .operator import apply_local_renames, apply_function_comments
 from .referee import select
 from .report import finish
-from .verify import stage_verified_file_candidate, verify_local_edit, verify_semantic_candidate
+from .verify import (stage_verified_file_candidate, verify_local_edit, verify_semantic_candidate,
+                     verify_comment_edit, check_preprocessed)
 
-# Each future operation (e.g. comments) needs its own transformation and verifier.
-OPERATIONS = {"rename_local": (apply_local_renames, verify_local_edit)}
+OPERATIONS = {"rename_local": (apply_local_renames, verify_local_edit),
+              "add_comments": (apply_function_comments, verify_comment_edit)}
 
 
 def inventory(source):
@@ -33,7 +34,7 @@ def inventory(source):
             for p in sorted(source.rglob("*")) if p.is_file()}
 
 
-def freeze(root, args, config, upstream, analyzer):
+def freeze(root, args, config, upstream, analyzer, model=None):
     inputs = root / "inputs"
     inputs.mkdir()
     hashes = snapshot(Path(config["target"]["source_dir"]), root / "baseline/source")
@@ -66,7 +67,8 @@ def freeze(root, args, config, upstream, analyzer):
     evaluation_hash = digest(args.evaluation_manifest) if args.evaluation_manifest else None
     version = runtime.preflight(config, root)
     manifest = runtime._make_manifest(config, hashes, version)
-    manifest.update(analyzer=analyzer.backend_name, upstream_run_id=Path(args.dynamic_run).resolve().name
+    manifest.update(analyzer=analyzer.backend_name, model=model,
+                    upstream_run_id=Path(args.dynamic_run).resolve().name
                     if upstream else None, operation=args.operations,
                     reference_sha256=digest(reference), repair_manifest_sha256=digest(repair),
                     evaluation_manifest_sha256=evaluation_hash, replay_sha256=digest(replay) if replay.exists() else None)
@@ -77,7 +79,20 @@ def freeze(root, args, config, upstream, analyzer):
     return cases, reference, manifest
 
 
-def attempt(root, result, advisor, selected, config, cases, expected):
+def _clean_rejected_attempt(attempt_dir, row, keep_rejected=False):
+    """Discard only reproducible candidate files, preserving build and decision evidence."""
+    if keep_rejected or row["status"] == "ACCEPTED":
+        return
+    source = attempt_dir / "source"
+    if source.exists():
+        shutil.rmtree(source)
+    for profile in ("normal", "instrumented"):
+        directory = attempt_dir / profile
+        if not directory.is_symlink():
+            (directory / "program").unlink(missing_ok=True)
+
+
+def attempt(root, result, advisor, selected, config, cases, expected, builds):
     started = time.monotonic()
     before = advisor.usage()
     func, plan = selected
@@ -85,7 +100,8 @@ def attempt(root, result, advisor, selected, config, cases, expected):
     directory = root / "attempts" / f"{index + 1:04d}"
     directory.mkdir()
     write(directory / "plan.json", plan)
-    row = dict(file=func.file_path, function=func.name, attempt=directory.name,
+    comments = plan["operation"] == "add_comments"
+    row = dict(operation=plan["operation"], file=func.file_path, function=func.name, attempt=directory.name,
                status="REJECTED", reason="interrupted")
     source = root / "best/source"
     original = (source / func.file_path).read_bytes()
@@ -93,22 +109,28 @@ def attempt(root, result, advisor, selected, config, cases, expected):
     checks, advice, diff = {}, {}, ""
     try:
         suggestions = advisor.suggest(plan, original[start:end], index)
-        advice["suggestions"] = suggestions
-        if not suggestions:
+        advice = suggestions if comments else {"suggestions": suggestions}
+        if not suggestions or (comments and suggestions == {"summary": "", "line_comments": []}):
             row.update(status="SKIPPED", reason="no suggestions")
             return
         transform, verify = OPERATIONS[plan["operation"]]
         edit = transform(original, func, plan, suggestions)
         candidate = edit.new_source_bytes
-        checks["alpha_equivalent"] = verify(original, candidate, func, suggestions)
-        if not checks["alpha_equivalent"]:
-            raise ValueError("alpha_equivalence_failed")
+        key = "comment_only" if comments else "alpha_equivalent"
+        checks[key] = verify(original, candidate, func, suggestions)
+        if not checks[key]:
+            raise ValueError("comment_verification_failed" if comments else "alpha_equivalence_failed")
         staged, diff = stage_verified_file_candidate(
             source, directory, result["best_source_sha256"], func.file_path, candidate)
         intended = dict(result["best_source_sha256"])
         intended[func.file_path] = hashlib.sha256(candidate).hexdigest()
         if inventory(staged) != intended:
             raise ValueError("candidate changed during staging")
+        checks["preprocessing"] = check_preprocessed(
+            source, staged, func, config, builds, None if comments else edit.applied_renames)
+        predicate = "unchanged" if comments else "equivalent"
+        if not all(item[predicate] for item in checks["preprocessing"].values()):
+            raise ValueError("preprocessed code changed")
         checks.update(verify_semantic_candidate(source, staged, directory, config, cases, expected,
                                                 result["baseline_results"]))
         row.update(reason=checks["reason"])
@@ -119,7 +141,11 @@ def attempt(root, result, advisor, selected, config, cases, expected):
             with runtime.commit_without_interrupts():
                 runtime.promote(directory, root)
                 result["best_source_sha256"] = hashes
-                row.update(status="ACCEPTED", renames=edit.applied_renames)
+                row["status"] = "ACCEPTED"
+                if comments:
+                    row["comments"] = edit.applied_comments
+                else:
+                    row["renames"] = edit.applied_renames
     except BudgetExhausted as exc:
         row.update(status="SKIPPED", reason=str(exc))
         result["budget_exhausted"] = True
@@ -136,6 +162,13 @@ def attempt(root, result, advisor, selected, config, cases, expected):
         (directory / "patch.diff").write_text(diff, encoding="utf-8")
         write(directory / "checks.json", checks)
         write(directory / "decision.json", row)
+        try:
+            _clean_rejected_attempt(directory, row, config["artifacts"].get("keep_rejected_candidates", False))
+        except TimeoutError:
+            raise
+        except OSError as exc:
+            row["cleanup_error"] = str(exc)
+            write(directory / "decision.json", row)
 
 
 def evaluate_frozen(root, result, config, path, manifest, cases, reference):
@@ -174,7 +207,11 @@ def run(args):
     restore = runtime.install_deadline(args.max_seconds)
     try:
         analyzer = make_analyzer(args.analyzer)
-        cases, reference, manifest = freeze(root, args, config, upstream, analyzer)
+        if args.mode == "llm":
+            advisor = LLMAdvisor(config, result, model=getattr(args, "model", None),
+                                 base_url=getattr(args, "base_url", None))
+        cases, reference, manifest = freeze(root, args, config, upstream, analyzer,
+                                            model=advisor.proposer.model if advisor else None)
         expected, records = collect_reference(reference, cases, config)
         write(baseline / "reference.json", records)
         builds = compile_profiles(baseline / "source", baseline, config)
@@ -192,14 +229,16 @@ def run(args):
         if set(current) != {c["id"] for c in cases} or failures(current):
             result.update(status="NEEDS_REPAIR", reason="baseline development cases failed")
             return result
-        advisor = ReplayAdvisor(root / "inputs/replay.json") if args.mode == "replay" else LLMAdvisor(config, result)
+        if args.mode == "replay":
+            advisor = ReplayAdvisor(root / "inputs/replay.json")
         processed = set()
         for _ in range(args.max_attempts):
-            selected = select(root / "best/source", config["build"]["sources"], analyzer, processed)
+            selected = select(root / "best/source", config["build"]["sources"], analyzer, processed,
+                              build_config=config["build"], operation=args.operations)
             if not selected:
                 break
             processed.add((selected[0].file_path, selected[0].name))
-            attempt(root, result, advisor, selected, config, cases, expected)
+            attempt(root, result, advisor, selected, config, cases, expected, builds)
             if result.get("budget_exhausted"):
                 break
         if inventory(root / "best/source") != result["best_source_sha256"]:
