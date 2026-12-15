@@ -32,8 +32,9 @@
 student_create/                  工作区容器，不是 Git 仓库
 ├── plugin_project/              插件 Git 仓库；在这里运行 Git 和下文命令
 │   ├── .git/                    原有提交历史、分支和远程配置
-│   ├── plugins/                 核心模块、CLI、GUI、配置示例和使用说明
-│   ├── tests/                   测试代码、固定样本和实验资料
+│   ├── plugins/                 核心模块、CLI、GUI 和配置示例
+│   ├── docs/                    使用说明和开发记录
+│   ├── tests/                   测试代码和固定样本
 │   ├── ignore/                  可再生成的本地环境和运行产物（按需创建）
 │   ├── README.md
 │   └── .gitignore
@@ -48,8 +49,8 @@ student_create/                  工作区容器，不是 Git 仓库
 
 分类遵循以下原则：
 
-- 能构成项目功能、需要协作维护的实现代码和公开说明放入 `plugins/`。
-- 用于验证功能或记录实验表现的测试代码、输入样本和结果放入 `tests/`。
+- 项目实现放入 `plugins/`，使用说明放入 `docs/usage/`。
+- 测试代码与固定样本放入 `tests/`，开发记录和历史实验结论放入 `docs/notes/`。
 - Ghidra 本体放入仓库同级的 `../ghidra_tools/`；申报书等不可再生成的资料放入 `../project_docs/`，并另行备份。
 - `ignore/` 整体不进入 Git，仅用于可再生成的环境、构建结果和日志；不要把唯一一份项目文档放在这里。
 - `.agents/`、`.codex/`、`.aws/` 是工作环境挂载点，保留在外层工作区目录。
@@ -108,7 +109,11 @@ $env:GHIDRA_INSTALL_DIR = (Resolve-Path ..\ghidra_tools\ghidra_12.2_PUBLIC).Path
 ./scripts/run.sh python -m pytest -q -p no:cacheprovider tests
 ```
 
-启动脚本仅配置当前子进程，不修改系统默认 Java 或用户 shell 配置。Ghidra 的设置和缓存分别保存在 `../ghidra_tools/runtime/config/` 和 `../ghidra_tools/runtime/cache/`。
+启动脚本仅配置当前子进程。默认工具目录为 `../ghidra_tools/`，可用 `TOOLS_DIR` 切换。也可单独设置 `GHIDRA_INSTALL_DIR`、`JAVA_HOME`、`VIRTUAL_ENV`、`QT_LIBS_DIR`、`XDG_CONFIG_HOME` 和 `XDG_CACHE_HOME`。相对路径以调用时的工作目录为准，空值沿用默认路径。已激活的 Python 虚拟环境会优先使用。如果指定的 Ghidra 目录不存在且工具目录下的默认安装可用，脚本会发出提示并使用该安装。
+
+```bash
+TOOLS_DIR=/opt/ghidra_tools ./scripts/run.sh python plugins/decompile_binary.py --help
+```
 
 在新环境中，创建 `../ghidra_tools/python_env/` 后，可以使用锁定的依赖清单和 Ghidra 自带的 PyGhidra wheel 恢复 Python 依赖：
 
@@ -126,11 +131,13 @@ LLM 修复仍需自行设置 `LLM_API_KEY`（以及可选的 `LLM_BASE_URL`、`L
 
 ```text
 .
-├── plugins/                      # 项目实现与公开说明
+├── docs/                         # usage/ 使用说明，notes/ 开发记录
+├── plugins/                      # 项目实现
 │   ├── decompile_binary.py       # 批处理反编译（PyGhidra）
 │   ├── decompile_helper.py        # 生成可编译工程
 │   ├── fix_jumptables.py          # 跳转表重建
-│   ├── decompile_gui.py           # PySide6 桌面界面
+│   ├── decompile_gui.py           # PySide6 桌面入口与任务线程
+│   ├── gui/                       # 对话框、控件与文件预览
 │   ├── repair_pipeline.py         # 一键修复流水线
 │   ├── orchestrator.py            # 静态修复总调度器
 │   ├── patch.py                   # 补丁引擎
@@ -143,7 +150,7 @@ LLM 修复仍需自行设置 `LLM_API_KEY`（以及可选的 `LLM_BASE_URL`、`L
 │   ├── link_stage.py              # 严格链接门禁
 │   ├── diff_harness.py            # 运行时差分验证
 │   └── dynamic_repair.py          # 动态修复 V1 入口
-├── tests/                        # 测试代码、固定样本和实验资料
+├── tests/                        # 测试代码和固定样本
 ├── ignore/                       # 本地环境与生成物，不进 Git
 ├── README.md
 └── .gitignore
@@ -185,7 +192,7 @@ python plugins/decompile_binary.py ./binaries --recursive --dry-run
 python plugins/decompile_binary.py "tests/*.o" -o ignore/generated/decomp_out
 ```
 
-默认情况下，每个输入文件会在输出目录下形成 `<文件名>_decomp/`，其中通常按函数保存 `.c` 文件。若多个输入具有相同文件名，目录名会追加由完整输入路径生成的稳定短哈希，避免相互覆盖。重名函数会在反编译前按入口地址生成唯一名称，使定义和调用保持一致。`--meta` 和 `--list-functions` 的文件也会写入对应的每文件输出目录。详细参数见 `plugins/decompile_binary_usage.txt` 或：
+默认情况下，每个输入文件会在输出目录下形成 `<文件名>_decomp/`，其中通常按函数保存 `.c` 文件。若多个输入具有相同文件名，目录名会追加由完整输入路径生成的稳定短哈希，避免相互覆盖。重名函数会在反编译前按入口地址生成唯一名称，使定义和调用保持一致。`--meta` 和 `--list-functions` 的文件也会写入对应的每文件输出目录。详细参数见 [decompile_binary_usage.txt](docs/usage/decompile_binary_usage.txt) 或：
 
 ```bash
 python plugins/decompile_binary.py --help
@@ -242,7 +249,7 @@ python plugins/decompile_helper.py globals <binary> <decomp_dir> -o globals.h
 python plugins/decompile_helper.py extract <binary> <decomp_dir> -o data_defs.c
 ```
 
-详细说明见 `plugins/decompile_helper_usage.txt`。
+详细说明见 [decompile_helper_usage.txt](docs/usage/decompile_helper_usage.txt)。
 
 ### 3. 自动静态修复闭环
 
@@ -277,6 +284,8 @@ python plugins/orchestrator.py \
 调度器支持 `--max-iter`（默认 10）、`--patches`（指定补丁文件）、`--rules-file`（自定义规则）、`--map` 和 `--make-cmd`。它同时解析 GCC 的编译错误与 ld 的链接错误（`undefined reference to`、`multiple definition of`），所以“编译通过”实际指全部目标文件编译成功且 `rebuilt.exe` 链接成功。达到轮数上限、没有可用补丁或无法解析错误时会停止并返回失败。
 
 退出码：`0` 表示某一轮 `make` 成功，即上述收敛标准达成；`1` 表示未收敛（达到轮数上限、提议器给不出补丁，或编译失败但解析不到错误）。该退出码只反映静态构建结果，不代表运行行为正确。
+
+LLM 遇到 HTTP 429、500、502、503、504 或临时网络错误时，默认最多重试 2 次。可用 `LLM_MAX_RETRIES=0` 关闭重试。`LLM_RETRY_BASE_DELAY` 设置初始退避秒数（默认 1 秒，指数退避含随机抖动，上限 30 秒）。429 返回有效的 `Retry-After` 秒数时优先采用该值。等待会耗尽剩余时间时直接返回错误。动态修复的每次重试都会占用调用和令牌预算，`usage().calls` 仍按未命中缓存的逻辑请求计数。
 
 LLM 相关环境变量：`LLM_CACHE`（默认 `1`，按提示词哈希缓存响应，重跑同一错误集为 0 token）、`LLM_CACHE_DIR`（默认 `~/.cache/decompile-llm`）、`LLM_MAX_TOKENS`（可选，限制单次输出长度）、`LLM_CONCURRENCY`（默认 4，仅当单轮上下文超过 `LLM_SPLIT_CHARS` 字符时才拆成多个并发请求）。`llm.py` 的实际默认模型为 `deepseek-chat`，可通过 `LLM_MODEL` 或 `--model` 覆盖。
 
@@ -344,7 +353,9 @@ python plugins/fix_argcount.py \
 python plugins/decompile_gui.py
 ```
 
-Windows 用户也可以双击 `plugins/启动反编译器.bat`。批处理文件使用系统 `PATH` 中的 `pythonw`，因此应确保对应 Python 环境已安装 PySide6 和项目所需依赖。
+Windows 用户也可以双击仓库根目录的 [启动反编译器.bat](启动反编译器.bat)。批处理文件使用系统 `PATH` 中的 `pythonw`，因此应确保对应 Python 环境已安装 PySide6 和项目所需依赖。
+
+文件树会跳过已识别的二进制文件，文本预览最多读取前 512 KiB。在“高级设置 → 规则 / 一键修复”中可勾选“最终编译后执行严格链接门禁”（默认关闭），对应 `--run-link-stage`。
 
 GUI 支持文件树、代码预览、日志和主题设置，单个输入时可以生成工程、修复签名和运行编译修复。默认工作目录位于输入旁的 `<stem>_work/`，多个输入时为 `batch_work/`，这些目录已被 Git 忽略。界面部分打开目录操作使用 Windows API，Linux/WSL 用户建议优先使用 CLI。
 
@@ -353,11 +364,8 @@ GUI 支持文件树、代码预览、日志和主题设置，单个输入时可�
 ### 核心反编译和工程生成
 
 - `decompile_binary.py`：PyGhidra 无界面批量反编译 CLI。负责输入发现、Ghidra 启动、项目创建、自动分析、函数筛选、代码导出、并行执行、状态恢复和元数据输出。
-- `decompile_binary_usage.txt`：上述 CLI 的详细参数、环境配置和使用示例。
 - `decompile_helper.py`：把一函数一文件的 Ghidra 伪 C 代码整理为可编译工程；生成类型、声明、全局数据和构建脚本，并执行常见语法及类型改写。
-- `decompile_helper_usage.txt`：工程生成器的子命令、输出结构和编译说明。
 - `decompile_gui.py`：基于 PySide6 的桌面入口。支持拖放二进制、启动反编译、生成工程、执行静态修复、浏览文件和查看日志。
-- `启动反编译器.bat`：Windows GUI 启动脚本，从脚本所在目录调用 `pythonw decompile_gui.py`。
 
 ### 编译错误与函数信息修复
 
@@ -371,10 +379,14 @@ GUI 支持文件树、代码预览、日志和主题设置，单个输入时可�
 - `fix_undeclared.py`：未声明符号修复器。只处理编译日志中实际出现的 `undeclared` 名称，并结合 ELF/PE 符号信息补充函数声明或数据定义。
 - `fix_argcount.py`：参数数量修复器。从 `too few/many arguments` 错误定位函数，统计调用点的实参数量并按多数结果修改声明和定义。
 
-### 项目说明
+## 使用说明与开发记录
 
-- `work.txt`：历史工作流程、环境变量、脚本关系、推荐执行顺序和技术边界。
-- `新增功能使用说明.txt`：对静态修复闭环、LLM 签名/类型修复、GUI 和测试功能的补充说明。
+- [decompile_binary_usage.txt](docs/usage/decompile_binary_usage.txt)：上述 CLI 的详细参数、环境配置和使用示例。
+- [decompile_helper_usage.txt](docs/usage/decompile_helper_usage.txt)：工程生成器的子命令、输出结构和编译说明。
+- [新增功能使用说明.txt](docs/usage/新增功能使用说明.txt)：对静态修复闭环、LLM 签名/类型修复、GUI 和测试功能的补充说明。
+- [work.txt](docs/notes/work.txt)：历史工作流程、环境变量、脚本关系、推荐执行顺序和技术边界。
+- [error.md](docs/notes/error.md)：GCC 常见 C 编译错误、典型信息和原因汇总。
+- [result.txt](docs/notes/result.txt)：项目在较大二进制样本上的分阶段实验结果和技术结论。
 
 这些已有说明文件中的部分路径和参数沿用整理前布局；从根目录执行时应使用 `plugins/` 前缀，测试资源使用 `tests/` 前缀。参数冲突时以当前源代码和本 README 为准。
 
@@ -387,10 +399,8 @@ GUI 支持文件树、代码预览、日志和主题设置，单个输入时可�
 - `test_jumptables.py`：跳转表恢复纯函数测试。
 - `test_complex.o`：端到端测试使用的 ELF 目标文件。
 - `test_out_fixed/`：端到端测试使用的固定反编译 `.c` 样本。
-- `error.md`：GCC 常见 C 编译错误、典型信息和原因汇总。
-- `result.txt`：项目在较大二进制样本上的分阶段实验结果和技术结论。
 
-`result.txt` 是历史记录，不代表当前环境重新运行的测试结果。固定测试样本属于版本管理内容：`.gitignore` 显式保留 `tests/test_complex.o`，也不会忽略 `tests/test_out_fixed/`。
+[result.txt](docs/notes/result.txt) 是历史记录，不代表当前环境重新运行的测试结果。固定测试样本属于版本管理内容：`.gitignore` 显式保留 `tests/test_complex.o`，也不会忽略 `tests/test_out_fixed/`。
 
 安装 pytest 后运行：
 
@@ -673,7 +683,7 @@ JSON 结果现使用临时文件加原子替换写入；原始源码和接受前
 ## 推荐开发约定
 
 - 从仓库根目录运行文档中的命令，便于路径保持一致。
-- 新的项目实现、CLI 和公开使用说明放入 `plugins/`。
+- 项目实现与 CLI 放入 `plugins/`，公开使用说明放入 `docs/usage/`。
 - 新的测试代码与可复现的小型测试样本放入 `tests/`。
 - Ghidra 放入 `../ghidra_tools/`，申报书等项目资料放入 `../project_docs/`；虚拟环境、反编译输出、构建目录和日志可放入 `ignore/`。
 - 运行 `git status` 后，只提交源码、公开文档与必要测试资产；不要提交 API Key、本机路径或大体积可再生成文件。

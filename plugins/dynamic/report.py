@@ -16,6 +16,8 @@ def run_metrics(result):
     after = result.get("repair_results") or {}
     comparable = [cid for cid, row in before.items() if row["passed"] and cid in after]
     return {
+        "baseline_compile_error_count": sum(len(rows) for rows in (result.get("baseline_compile_errors") or {}).values()),
+        "llm_usage": result.get("llm_usage"),
         "baseline_compiled": result.get("baseline_compiled"),
         "baseline_cases": case_counts(before),
         "repair_cases": case_counts(after),
@@ -45,6 +47,12 @@ def write_report(root, result):
         summaries.append(f"<li>{label}：{value}</li>")
     summaries.append("<li>固定回归用例：%d；接受候选：%d/%d</li>" % (
         metrics["fixed_regression_count"], metrics["accepted_attempts"], metrics["attempts"]))
+    for profile, errors in (result.get("baseline_compile_errors") or {}).items():
+        detail = "未定位到工程源码，请查看编译日志"
+        if errors:
+            first = errors[0]
+            detail = f'{first["file"]}:{first["line"]}:{first["col"]} {first["message"]}'
+        summaries.append(f"<li>基线编译失败（{escape(profile)}，定位到 {len(errors)} 条错误） {escape(detail)}</li>")
     rows = []
     for label, key in (("修复前", "baseline_results"), ("修复后", "repair_results"), ("独立评估", "evaluation_results")):
         cases = result.get(key) or {}
@@ -56,8 +64,17 @@ def write_report(root, result):
                                         (label, cid, "通过" if row["passed"] else "未通过", "; ".join(issues))) + "</tr>")
     attempts = []
     for row in result["attempts"]:
-        attempts.append('<li><a href="attempts/%04d/decision.json">候选 %d</a>：%s — %s</li>' %
-                        (row["attempt"], row["attempt"], "接受" if row["accepted"] else "探索" if row.get("explored") else "拒绝", escape(row["reason"])))
+        number = row["attempt"]
+        status = "接受" if row["accepted"] else "探索" if row.get("explored") else "拒绝"
+        cost = []
+        if "elapsed_seconds" in row:
+            cost.append(f'{row["elapsed_seconds"]:.3f} 秒')
+        usage = row.get("llm_delta")
+        if usage:
+            cost.append(f'输入 {usage.get("prompt_tokens", 0)} / 输出 {usage.get("completion_tokens", 0)} tokens')
+        suffix = "（" + "，".join(cost) + "）" if cost else ""
+        attempts.append(f'<li><a href="attempts/{number:04d}/decision.json">候选 {number:d}</a>'
+                        f'{escape(suffix)} {status} — {escape(row["reason"])}</li>')
     content = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>动态修复报告</title><style>body{font:16px system-ui;max-width:1100px;margin:40px auto;padding:0 24px;color:#172433}

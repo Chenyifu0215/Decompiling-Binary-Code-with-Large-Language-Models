@@ -25,7 +25,9 @@ int main(void)
 """
     repaired = fa.rewrite_params(source, "add", 2)
     assert "int add(int a, int b)" in repaired
-    assert "undefined8" not in repaired
+    # 只检查重写后的函数定义/函数体本身未退化为 undefined8，避免误伤文件顶部的 typedef 声明
+    func_section = repaired.split("int add(", 1)[1]
+    assert "undefined8" not in func_section
     assert "return a + b;" in repaired
 
     src = tmp_path / "argcount_test.c"

@@ -11,10 +11,11 @@
   5. LLM 类型修复（fix_types_llm --verify）
   6. 规则链：冲突 / 未声明 / 参数数 / 位运算
   7. 静态修复（orchestrator，--no-prepare，保留前面修复）
-  8. 最终 make -k 编译
+  8. 最终编译与原型门禁
+  9. 可选链接门禁与动态修复
 
 Ghidra 目录未显式给出时自动探测；探测不到才跳过跳转表/签名/类型。
-任何可选步骤失败都会继续后续步骤，最终以编译结果作为退出码。
+最终编译及启用的门禁全部通过时退出码为 0。动态修复独立使用 YAML 指定的工程和参考程序。
 """
 
 import argparse
@@ -23,9 +24,11 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from build_utils import write_json_atomic
 from orchestrator import compile_build, compile_build_metrics
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -105,13 +108,17 @@ def _wave_should_continue(report, before_metrics, after_metrics):
 def run_wave_stage(stage_name, command, report_path, build_dir,
                    rebuild_command, max_waves=5):
     """Run one repair wave, evaluate it, then expand while it is productive."""
+    return _run_waves(stage_name, command, report_path, build_dir, rebuild_command, max_waves, run_step)
+
+
+def _run_waves(stage_name, command, report_path, build_dir, rebuild_command, max_waves, step):
     _ok, _errors, before_metrics = compile_build_metrics(build_dir)
     reports = []
     for wave_no in range(1, max_waves + 1):
-        code = run_step("%s 波次 %d" % (stage_name, wave_no), command)
+        code = step("%s 波次 %d" % (stage_name, wave_no), command)
         report = _read_json(report_path)
         reports.append(report)
-        rebuild_code = run_step("%s 波次 %d 后重建" % (stage_name, wave_no),
+        rebuild_code = step("%s 波次 %d 后重建" % (stage_name, wave_no),
                                 rebuild_command)
         if rebuild_code != 0:
             break
@@ -197,7 +204,94 @@ def rule_steps(build_dir, binary, argcount_min_ratio=0.0,
     return steps
 
 
-def main():
+class StageRecorder:
+    """轻量记录各阶段执行状态、耗时与退出码，最终落盘 pipeline_summary.json。"""
+
+    def __init__(self, binary, decomp_dir, build_dir, proposer):
+        self.started_at = datetime.now(timezone.utc).isoformat()
+        self._t0 = time.monotonic()
+        self.binary = str(binary)
+        self.decomp_dir = str(decomp_dir)
+        self.build_dir = str(build_dir)
+        self.proposer = str(proposer)
+        self.stages = []
+        self.final = {"compile_ok": None, "compile_error_count": None, "proto_ok": None,
+                      "link_ok": None, "dynamic_ok": None, "overall_ok": False}
+
+    def record(self, name, *, status, returncode=0, elapsed_seconds=0.0, detail=None):
+        entry = {
+            "name": name,
+            "status": status,  # "ok" | "failed" | "skipped"
+            "returncode": returncode,
+            "elapsed_seconds": round(float(elapsed_seconds), 3),
+        }
+        if detail:
+            entry["detail"] = detail
+        self.stages.append(entry)
+        return entry
+
+    def step(self, name, cmd):
+        start = time.monotonic()
+        code = None
+        try:
+            code = run_step(name, cmd)
+            return code
+        finally:
+            self.record(name, status="ok" if code == 0 else "failed", returncode=code,
+                        elapsed_seconds=time.monotonic() - start)
+
+    def to_dict(self):
+        return {
+            "schema_version": 1,
+            "started_at": self.started_at,
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "elapsed_seconds": round(time.monotonic() - self._t0, 3),
+            "binary": self.binary,
+            "decomp_dir": self.decomp_dir,
+            "build_dir": self.build_dir,
+            "proposer": self.proposer,
+            "final": self.final,
+            "stages": list(self.stages),
+        }
+
+
+def build_link_stage_cmd(python_exe, script_dir, build_dir, *,
+                         binary=None, decomp_dir=None, out_exe=None,
+                         libs=None, allow_stubs=False, report_path=None):
+    """构造 link_stage.py 命令行（默认严格模式，不开启 allow_stubs）。"""
+    cmd = [python_exe, Path(script_dir) / "link_stage.py", str(build_dir)]
+    if binary:
+        cmd += ["--binary", str(binary)]
+    if decomp_dir:
+        cmd += ["--decomp-dir", str(decomp_dir)]
+    if out_exe:
+        cmd += ["--out-exe", str(out_exe)]
+    if libs:
+        cmd += ["--libs", str(libs)]
+    if report_path:
+        cmd += ["--report", str(report_path)]
+    if allow_stubs:
+        cmd.append("--allow-stubs")
+    return cmd
+
+
+def build_dynamic_repair_cmd(python_exe, script_dir, config_path, *,
+                             evaluation_manifest=None, result_file=None):
+    """构造 dynamic_repair.py 命令行。"""
+    cmd = [
+        python_exe,
+        Path(script_dir) / "dynamic_repair.py",
+        "--config",
+        str(Path(config_path).resolve()),
+    ]
+    if evaluation_manifest:
+        cmd += ["--evaluation-manifest", str(Path(evaluation_manifest).resolve())]
+    if result_file:
+        cmd += ["--result-file", str(Path(result_file).resolve())]
+    return cmd
+
+
+def _parse_args():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("binary")
     ap.add_argument("decomp_dir")
@@ -272,7 +366,19 @@ def main():
     ap.add_argument("--static-rules-file", default=None)
     ap.add_argument("--static-patches", default=None)
     ap.add_argument("--static-make-cmd", default=None)
+    ap.add_argument("--run-link-stage", action="store_true",
+                    help="最终编译后运行 link_stage.py 严格链接门禁")
+    ap.add_argument("--link-out-exe", default=None)
+    ap.add_argument("--link-libs", default=None)
+    ap.add_argument("--link-allow-stubs", action="store_true", help="允许桩函数，仅用于冒烟测试")
+    ap.add_argument("--dynamic-config", default=None,
+                    help="编译/链接通过后衔接 dynamic_repair.py 的 YAML 配置路径")
+    ap.add_argument("--dynamic-eval-manifest", default=None)
+    ap.add_argument("--summary-report", default=None,
+                    help="统一流水线摘要 JSON 路径（默认 <build_dir>/pipeline_summary.json）")
     args = ap.parse_args()
+    if args.dynamic_eval_manifest and not args.dynamic_config:
+        ap.error("--dynamic-eval-manifest requires --dynamic-config")
     if args.cost_saving:
         args.signature_wave_size = args.signature_wave_size or 40
         args.type_wave_size = args.type_wave_size or 40
@@ -280,11 +386,41 @@ def main():
         args.static_max_iter = min(args.static_max_iter, 5)
         args.request_budget = args.request_budget or 60
 
-    binary = Path(args.binary).resolve()
-    decomp_dir = Path(args.decomp_dir).resolve()
-    build_dir = Path(args.build_dir).resolve() if args.build_dir else (
-        decomp_dir.parent / (binary.stem + "_build")
-    )
+    return args
+
+
+def _print_plan(args, ghidra_dir):
+    plan = []
+    if not args.skip_jumptables and ghidra_dir:
+        plan.append("跳转表")
+    plan.append("生成工程")
+    if not args.skip_rules:
+        plan.append("冲突预修复")
+    if args.sigs and not args.skip_signatures:
+        plan.append("手工签名")
+    if not args.skip_signatures and ghidra_dir:
+        plan.append("LLM签名")
+    if not args.no_prototype_fix:
+        plan.append("原型校验")
+    if not args.skip_types and ghidra_dir:
+        plan.append("LLM类型")
+    if not args.skip_rules:
+        plan.append("规则链")
+    if not args.skip_static:
+        plan.append("静态修复")
+    plan.append("编译")
+    if not args.no_proto_gate:
+        plan.append("原型门禁")
+    if args.run_link_stage:
+        plan.append("链接门禁")
+    if args.dynamic_config:
+        plan.append("动态修复")
+    print("[一键修复] 修复链: " + " -> ".join(plan), flush=True)
+    if ghidra_dir:
+        print("[一键修复] Ghidra: %s" % ghidra_dir, flush=True)
+
+
+def _run_repairs(args, binary, decomp_dir, build_dir, recorder, summary):
     map_path = str(Path(args.map).resolve()) if args.map else None
     state_path = Path(args.state_file) if args.state_file else (
         build_dir / ".repair_wave" / "state.json")
@@ -307,36 +443,7 @@ def main():
     if args.jt_timeout:
         jt_args += ["--timeout", str(args.jt_timeout)]
 
-    if not binary.is_file():
-        print("binary not found: %s" % binary, flush=True)
-        return 1
-    if not decomp_dir.is_dir():
-        print("decomp dir not found: %s" % decomp_dir, flush=True)
-        return 1
-
-    plan = []
-    if not args.skip_jumptables and ghidra_dir:
-        plan.append("跳转表")
-    plan.append("生成工程")
-    if not args.skip_rules:
-        plan.append("冲突预修复")
-    if args.sigs and not args.skip_signatures:
-        plan.append("手工签名")
-    if not args.skip_signatures and ghidra_dir:
-        plan.append("LLM签名")
-    if not args.no_prototype_fix:
-        plan.append("原型校验")
-    if not args.skip_types and ghidra_dir:
-        plan.append("LLM类型")
-    if not args.skip_rules:
-        plan.append("规则链")
-    if not args.skip_static:
-        plan.append("静态修复")
-    plan.append("编译")
-    print("[一键修复] 修复链: " + " -> ".join(plan), flush=True)
-    if ghidra_dir:
-        print("[一键修复] Ghidra: %s" % ghidra_dir, flush=True)
-
+    _print_plan(args, ghidra_dir)
     force_build = False
     if not args.skip_jumptables and ghidra_dir:
         own_report = not args.jt_report
@@ -354,7 +461,7 @@ def main():
             cmd.append("--dry-run")
         if args.no_reuse:
             cmd.append("--no-reuse")
-        code = run_step("跳转表重建", cmd)
+        code = recorder.step("跳转表重建", cmd)
         fixed = 0
         if code == 0 and report.is_file():
             try:
@@ -371,10 +478,12 @@ def main():
     else:
         print("[一键修复] 未找到 Ghidra，跳过跳转表重建", flush=True)
 
-    if force_build or not build_dir.is_dir():
+    # A failed generation may leave only our summary in a newly created directory.
+    summary_only = build_dir.is_dir() and summary.is_file() and set(build_dir.iterdir()) == {summary}
+    if force_build or not build_dir.is_dir() or summary_only:
         if force_build and build_dir.is_dir():
             print("[一键修复] 重建工程（跳转表已更新）: %s" % build_dir, flush=True)
-        code = run_step("生成可编译工程", helper_cmd(
+        code = recorder.step("生成可编译工程", helper_cmd(
             str(binary), str(decomp_dir), str(build_dir), map_path
         ))
         if code != 0:
@@ -385,7 +494,7 @@ def main():
     # 签名/类型修复前先清掉与系统头冲突的同名函数（一个函数可放大几千条错误，
     # 会把 --prescreen / --verify 的 baseline 带偏）
     if not args.skip_rules:
-        run_step("规则预修复：冲突", [
+        recorder.step("规则预修复：冲突", [
             PYTHON, SCRIPT_DIR / "fix_conflicts.py", str(build_dir),
         ])
 
@@ -396,7 +505,7 @@ def main():
                 prototype_fix=not args.no_prototype_fix,
                 dry_run=args.rule_dry_run,
                 undeclared_log=args.undeclared_log):
-            run_step("省钱预规则：" + name, cmd)
+            recorder.step("省钱预规则：" + name, cmd)
 
     if args.sigs and not args.skip_signatures:
         sig_path = Path(args.sigs).resolve()
@@ -414,10 +523,10 @@ def main():
                 manual_cmd.append("--no-analyze")
             if args.sig_dump:
                 manual_cmd += ["--dump"] + args.sig_dump
-            code = run_step("手工签名回灌", manual_cmd)
+            code = recorder.step("手工签名回灌", manual_cmd)
             if code != 0:
                 print("[一键修复] 手工签名未成功，继续后续步骤", flush=True)
-            code = run_step("手工签名后重建工程", helper_cmd(
+            code = recorder.step("手工签名后重建工程", helper_cmd(
                 str(binary), str(decomp_dir), str(build_dir), map_path
             ))
             if code != 0:
@@ -455,18 +564,18 @@ def main():
             cmd.append("--prescreen")
         if args.no_reuse:
             cmd.append("--no-reuse")
-        run_wave_stage(
+        _run_waves(
             "签名修复", cmd, journal_dir / "signature_wave_report.json",
             build_dir, helper_cmd(
                 str(binary), str(decomp_dir), str(build_dir), map_path),
-            max_waves=5)
+            max_waves=5, step=recorder.step)
     elif args.skip_signatures:
         print("[一键修复] 跳过签名修复", flush=True)
     else:
         print("[一键修复] 未找到 Ghidra，跳过签名修复", flush=True)
 
     if not args.no_prototype_fix:
-        run_step("原型校验", [
+        recorder.step("原型校验", [
             PYTHON, SCRIPT_DIR / "fix_prototypes.py", str(build_dir),
         ])
     else:
@@ -494,10 +603,10 @@ def main():
             cmd.append("--verify")
         if args.no_reuse:
             cmd.append("--no-reuse")
-        run_wave_stage(
+        _run_waves(
             "类型修复", cmd, type_report, build_dir,
             helper_cmd(str(binary), str(decomp_dir), str(build_dir), map_path),
-            max_waves=5)
+            max_waves=5, step=recorder.step)
     elif args.skip_types:
         print("[一键修复] 跳过类型修复", flush=True)
     else:
@@ -512,7 +621,7 @@ def main():
             dry_run=args.rule_dry_run,
             undeclared_log=args.undeclared_log,
         ):
-            run_step(name, cmd)
+            recorder.step(name, cmd)
     else:
         print("[一键修复] 跳过规则修复链", flush=True)
 
@@ -545,7 +654,7 @@ def main():
             cmd += ["--patches", str(Path(args.static_patches).resolve())]
         if args.static_make_cmd:
             cmd += ["--make-cmd", args.static_make_cmd]
-        code = run_step("静态修复", cmd)
+        code = recorder.step("静态修复", cmd)
         if code != 0:
             print("[一键修复] 静态修复未收敛，继续最终编译", flush=True)
     else:
@@ -560,7 +669,7 @@ def main():
         if ghidra_dir:
             link_repair_cmd += ["--ghidra-dir", ghidra_dir]
         link_repair_cmd += project_args
-        run_step("严格链接期数据恢复", link_repair_cmd)
+        recorder.step("严格链接期数据恢复", link_repair_cmd)
     else:
         print("[一键修复] 跳过严格链接期数据恢复", flush=True)
 
@@ -578,11 +687,23 @@ def main():
         if ghidra_dir:
             link_llm_cmd += ["--ghidra-dir", ghidra_dir]
         link_llm_cmd += project_args
-        run_step("LLM 链接期修复", link_llm_cmd)
+        recorder.step("LLM 链接期修复", link_llm_cmd)
     else:
         print("[一键修复] 跳过 LLM 链接期修复", flush=True)
 
-    ok, errors = compile_build(str(build_dir))
+    return 0
+
+
+def _final_gates(args, binary, decomp_dir, build_dir, recorder):
+    start = time.monotonic()
+    code = None
+    try:
+        ok, errors = compile_build(str(build_dir))
+        code = 0 if ok else 1  # compile_build exposes only a success flag.
+    finally:
+        recorder.record("最终编译", status="ok" if code == 0 else "failed", returncode=code,
+                        elapsed_seconds=time.monotonic() - start)
+    recorder.final.update(compile_ok=ok, compile_error_count=sum(e.get("kind") == "error" for e in errors))
     print("[一键修复] 最终编译: %s" % ("OK" if ok else "FAIL"), flush=True)
     if not ok:
         for e in errors:
@@ -592,14 +713,74 @@ def main():
     proto_ok = True
     if not args.no_proto_gate:
         proto_report = build_dir / "proto_check_final.json"
-        proto_code = run_step("最终原型门禁", [
+        proto_code = recorder.step("最终原型门禁", [
             PYTHON, SCRIPT_DIR / "proto_check.py", str(build_dir),
             "--report", str(proto_report),
         ])
         proto_ok = proto_code == 0
         if not proto_ok:
             print("[一键修复] 原型门禁失败：仍有调用点/原型不一致", flush=True)
-    return 0 if ok and proto_ok else 1
+    else:
+        recorder.record("最终原型门禁", status="skipped", returncode=None)
+    recorder.final["proto_ok"] = proto_ok
+    passed = ok and proto_ok
+    if args.run_link_stage and passed:
+        cmd = build_link_stage_cmd(PYTHON, SCRIPT_DIR, build_dir, binary=binary,
+                                   decomp_dir=decomp_dir, out_exe=args.link_out_exe,
+                                   libs=args.link_libs, allow_stubs=args.link_allow_stubs)
+        if args.skip_llm_link_repair:
+            cmd.append("--no-llm-link-repair")
+        elif args.model:
+            cmd += ["--link-llm-model", args.model]
+        passed = recorder.step("链接门禁", cmd) == 0
+        recorder.final.update(link_ok=passed, link_allow_stubs=args.link_allow_stubs)
+    else:
+        recorder.record("链接门禁", status="skipped", returncode=None,
+                        detail="upstream failed" if args.run_link_stage else "disabled")
+    if args.dynamic_config and passed:
+        cmd = build_dynamic_repair_cmd(PYTHON, SCRIPT_DIR, args.dynamic_config,
+                                       evaluation_manifest=args.dynamic_eval_manifest,
+                                       result_file=build_dir / "dynamic_result.json")
+        recorder.final["dynamic_config"] = str(Path(args.dynamic_config).resolve())
+        passed = recorder.step("动态修复", cmd) == 0
+        recorder.final["dynamic_ok"] = passed
+    else:
+        recorder.record("动态修复", status="skipped", returncode=None,
+                        detail="upstream failed" if args.dynamic_config else "disabled")
+    recorder.final["overall_ok"] = passed
+    return 0 if passed else 1
+
+
+def main():
+    args = _parse_args()
+    binary = Path(args.binary).resolve()
+    decomp_dir = Path(args.decomp_dir).resolve()
+    build_dir = Path(args.build_dir).resolve() if args.build_dir else (
+        decomp_dir.parent / (binary.stem + "_build")
+    )
+    if not binary.is_file():
+        print("binary not found: %s" % binary, flush=True)
+        return 1
+    if not decomp_dir.is_dir():
+        print("decomp dir not found: %s" % decomp_dir, flush=True)
+        return 1
+
+    summary = Path(args.summary_report).absolute() if args.summary_report else build_dir / "pipeline_summary.json"
+    protected = [binary, args.map, args.sigs, args.dynamic_config, args.dynamic_eval_manifest,
+                 build_dir / "dynamic_result.json", build_dir / "proto_check_final.json"]
+    if args.run_link_stage:
+        protected.extend([build_dir / "link_report.json", build_dir / (args.link_out_exe or "rebuilt_stub.exe")])
+    if summary.is_dir() or summary.resolve() in {Path(path).resolve() for path in protected if path}:
+        print("摘要路径与输入或动态结果冲突", file=sys.stderr)
+        return 1
+    recorder = StageRecorder(binary, decomp_dir, build_dir, args.proposer)
+    try:
+        code = _run_repairs(args, binary, decomp_dir, build_dir, recorder, summary)
+        if code:
+            return code
+        return _final_gates(args, binary, decomp_dir, build_dir, recorder)
+    finally:
+        write_json_atomic(summary, recorder.to_dict())
 
 
 if __name__ == "__main__":

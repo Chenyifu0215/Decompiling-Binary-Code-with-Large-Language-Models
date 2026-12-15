@@ -43,6 +43,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from build_utils import to_wsl, write_json_atomic
+
 import repair_metrics
 
 LOG = logging.getLogger("sig_txn")
@@ -76,11 +78,6 @@ MAX_NEW_SIGNATURES = 50
 
 IS_WINDOWS = platform.system() == "Windows"
 
-try:  # the project's own Windows -> WSL path translation
-    from orchestrator import to_wsl as _orchestrator_to_wsl
-except Exception:  # pragma: no cover - only when imported out of tree
-    _orchestrator_to_wsl = None
-
 HIDDEN_DECISIONS = [
     "默认回滚：fix_signatures 在修改前持久化旧签名字段；回滚时重新应用旧签名。"
     "这是签名语义回滚，不是 .rep 字节级快照，也不会删除新签名可能创建的孤儿数据类型。",
@@ -110,18 +107,6 @@ class InputError(RuntimeError):
 # --------------------------------------------------------------------------- #
 # Platform / command helpers
 # --------------------------------------------------------------------------- #
-
-
-def to_wsl(path):
-    """Translate a Windows path for WSL (delegates to orchestrator.to_wsl)."""
-    if _orchestrator_to_wsl is not None:
-        return _orchestrator_to_wsl(path)
-    p = str(Path(path).resolve())
-    if not IS_WINDOWS:
-        return p
-    if len(p) >= 2 and p[1] == ":":
-        return "/mnt/" + p[0].lower() + p[2:].replace("\\", "/")
-    return p.replace("\\", "/")
 
 
 def make_command(build_dir, jobs=MAKE_JOBS):
@@ -1135,11 +1120,7 @@ def signature_names(specs):
 
 
 def write_report(report, path):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
-    path.write_text(text, encoding="utf-8")
-    return path
+    return write_json_atomic(path, report)
 
 
 def _now_iso():

@@ -63,24 +63,13 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from build_utils import to_wsl, write_json_atomic
+
 # --------------------------------------------------------------------------- #
 # Path / toolchain helpers
 # --------------------------------------------------------------------------- #
 
 IS_WINDOWS = platform.system() == "Windows"
-
-try:  # the project's canonical Windows -> WSL path translation
-    from orchestrator import to_wsl
-except Exception:  # pragma: no cover - defensive standalone fallback
-
-    def to_wsl(path):  # type: ignore[misc]
-        p = str(Path(path).resolve())
-        if platform.system() != "Windows":
-            return p
-        if len(p) >= 2 and p[1] == ":":
-            return "/mnt/" + p[0].lower() + p[2:].replace("\\", "/")
-        return p.replace("\\", "/")
-
 
 STUBGEN_PATH = Path(__file__).resolve().with_name("stubgen.py")
 
@@ -1365,12 +1354,7 @@ def _base_report(exe_path: Path) -> dict:
 
 
 def _write_report(report_path: Path, report: dict) -> None:
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(
-        json.dumps(report, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+    write_json_atomic(report_path, report)
 
 
 def link_build(

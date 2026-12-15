@@ -16,11 +16,12 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from build_utils import to_wsl, write_json_atomic
+
 import diff_harness
 import fix_link_llm
 import link_repair as lr
 from llm import LLMProposer
-from orchestrator import to_wsl
 from patch import apply_patch_list
 
 
@@ -230,8 +231,7 @@ def validate_actions(actions, evidence, build_dir):
 
 def _write_report(path, report):
     if path:
-        Path(path).write_text(json.dumps(report, indent=2) + "\n",
-                              encoding="utf-8")
+        write_json_atomic(path, report)
 
 
 def repair_runtime_llm(original, rebuilt, binary, build_dir, corpus, out_dir,

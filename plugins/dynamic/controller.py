@@ -106,12 +106,33 @@ def reserve_proposal(config, proposer, result, prompt, evidence):
     settings = config["repair"]
     # Conservative byte reservation, not an exact tokenizer/billing estimate.
     reservation = len((prompt + json.dumps(evidence, ensure_ascii=False)).encode("utf-8")) + settings["max_completion_tokens"] + 1024
-    if result["llm_requests"] >= settings["max_llm_calls"] or result["reserved_tokens"] + reservation > settings["max_total_tokens"]:
-        return False
+
+    def reserve_request():
+        if (result["llm_requests"] >= settings["max_llm_calls"] or
+                result["reserved_tokens"] + reservation > settings["max_total_tokens"]):
+            return False
+        result["llm_requests"] += 1
+        result["reserved_tokens"] += reservation  # Failed requests consume reservation too.
+        return True
+
+    proposer.retry_reservation = reserve_request
+    proposer.request_deadline = config.get("_deadline", float("inf"))
     proposer.timeout = remaining_timeout(config, 120)
-    result["llm_requests"] += 1
-    result["reserved_tokens"] += reservation  # Failed requests consume reservation too.
-    return True
+    return reserve_request()
+
+
+def _compile_errors(builds, inventory, source):
+    return {
+        profile: parse_compile_errors(decode(build.get("stderr", "")).decode("utf-8", "replace"),
+                                      inventory, source)
+        for profile, build in builds.items() if not build["ok"]
+    }
+
+
+def _usage_delta(before, after):
+    return {key: max(0, after.get(key, 0) - before.get(key, 0))
+            for key in ("calls", "cache_hits", "prompt_tokens", "completion_tokens")
+            if key in before or key in after}
 
 
 def build_attempt(attempt, base_source, entry, inventory, config, decision, compile_fix=None):
@@ -142,9 +163,7 @@ def build_attempt(attempt, base_source, entry, inventory, config, decision, comp
         decision["compile_retries"] = index
         decision["build_artifact"] = candidate.relative_to(attempt).as_posix()
         builds = compile_profiles(candidate / "source", candidate, config)
-        errors = {profile: parse_compile_errors(decode(build["stderr"]).decode("utf-8", "replace"),
-                                                inventory, candidate / "source")
-                  for profile, build in builds.items() if not build["ok"]}
+        errors = _compile_errors(builds, inventory, candidate / "source")
         if not errors:
             break
         write_json(candidate / "compile_errors.json", errors)
@@ -156,6 +175,52 @@ def build_attempt(attempt, base_source, entry, inventory, config, decision, comp
         if not isinstance(correction, list) or not correction:
             raise ValueError("compile correction must be a nonempty patch list")
     return candidate, patches, diff, builds
+
+
+def _make_manifest(config, inventory, compiler_version):
+    manifest = {"schema_version": 1, "config": {k: v for k, v in config.items() if not k.startswith("_")},
+                "source_sha256": inventory, "python": sys.version, "platform": platform.platform(),
+                "compiler_version": compiler_version, "tool_sha256": {},
+                "reference_sha256": None, "repair_manifest_sha256": None,
+                "evaluation_manifest_sha256": None,
+                "model": os.environ.get("LLM_MODEL", "deepseek-chat") if config["repair"]["proposer"] == "llm" else None}
+    for tool in sorted(Path(__file__).parent.glob("*.py")):
+        manifest["tool_sha256"][tool.name] = digest(tool)
+    manifest["tool_sha256"]["llm.py"] = digest(Path(__file__).parents[1] / "llm.py")
+    return manifest
+
+
+def _clean_candidate(attempt, row):
+    staged = [attempt, *(attempt / "compile").glob("[0-9][0-9][0-9][0-9]")]
+    for build_dir in staged:
+        if (row["accepted"] or row.get("explored")) and build_dir.relative_to(attempt).as_posix() == row.get("build_artifact"):
+            continue
+        if (build_dir / "source").exists():
+            shutil.rmtree(build_dir / "source")
+        for profile in ("normal", "instrumented"):
+            (build_dir / profile / "program").unlink(missing_ok=True)
+
+
+def _input_key(case):
+    return json.dumps({k: case[k] for k in ("args", "stdin", "files")}, sort_keys=True)
+
+
+def _evaluate_heldout(evaluation_manifest, manifest, cases, reference, root, config, result):
+    if digest(evaluation_manifest) != manifest["evaluation_manifest_sha256"]:
+        raise ValueError("evaluation manifest changed during repair")
+    heldout = load_cases(evaluation_manifest)
+    repair_inputs = {_input_key(c) for c in cases}
+    if any(_input_key(c) in repair_inputs for c in heldout):
+        raise ValueError("independent evaluation must not repeat repair inputs")
+    oracle, records = collect_reference(reference, heldout, config)
+    write_json(root / "evaluation_reference.json", records)
+    write_json(root / "evaluation_manifest.json", {"schema_version": 1, "cases": heldout})
+    evaluated = evaluate(best_builds(root), heldout, oracle, config)
+    result["evaluation_results"] = evaluated
+    if not failures(result["repair_results"]) and not failures(evaluated):
+        result.update(status="TEST_VALIDATED", reason="repair and independent evaluation cases passed")
+    else:
+        result.update(status="PARTIAL" if result["accepted_count"] else "NO_PROGRESS", reason="remaining failures on repair or independent evaluation cases")
 
 
 def run(config, evaluation_manifest=None, progress=print):
@@ -182,15 +247,7 @@ def run(config, evaluation_manifest=None, progress=print):
         resolve_build(config, inventory)
         repair_path = config["tests"]["repair_manifest"]
         reference_path = config["target"]["reference_binary"]
-        manifest = {"schema_version": 1, "config": {k: v for k, v in config.items() if not k.startswith("_")},
-                    "source_sha256": inventory, "python": sys.version, "platform": platform.platform(),
-                    "compiler_version": compiler_version, "tool_sha256": {},
-                    "reference_sha256": None, "repair_manifest_sha256": None,
-                    "evaluation_manifest_sha256": None,
-                    "model": os.environ.get("LLM_MODEL", "deepseek-chat") if config["repair"]["proposer"] == "llm" else None}
-        for tool in sorted(Path(__file__).parent.glob("*.py")):
-            manifest["tool_sha256"][tool.name] = digest(tool)
-        manifest["tool_sha256"]["llm.py"] = digest(Path(__file__).parents[1] / "llm.py")
+        manifest = _make_manifest(config, inventory, compiler_version)
         if not repair_path or not reference_path:
             result["reason"] = "reference binary and nonempty repair manifest are required"
             write_json(root / "manifest.json", manifest)
@@ -200,9 +257,6 @@ def run(config, evaluation_manifest=None, progress=print):
             raise ValueError("repair manifest cannot be the independent evaluation manifest")
         cases = load_cases(repair_path)
 
-        def input_key(case):
-            return json.dumps({k: case[k] for k in ("args", "stdin", "files")}, sort_keys=True)
-
         regression_path = config["tests"].get("regression_manifest")
         if regression_path:
             if config["repair"]["proposer"] == "llm":
@@ -211,7 +265,7 @@ def run(config, evaluation_manifest=None, progress=print):
                                         or digest(regression_path) == digest(evaluation_manifest)):
                 raise ValueError("regression manifest cannot be the independent evaluation manifest")
             extra = load_cases(regression_path)
-            if {c["id"] for c in cases} & {c["id"] for c in extra} or {input_key(c) for c in cases} & {input_key(c) for c in extra}:
+            if {c["id"] for c in cases} & {c["id"] for c in extra} or {_input_key(c) for c in cases} & {_input_key(c) for c in extra}:
                 raise ValueError("regression cases must not repeat repair IDs or inputs")
             cases.extend(extra)
             result["fixed_regression_cases"] = [c["id"] for c in extra]
@@ -238,6 +292,7 @@ def run(config, evaluation_manifest=None, progress=print):
         builds = compile_profiles(baseline / "source", baseline, config)
         result["baseline_compiled"] = all(b["ok"] for b in builds.values())
         if not result["baseline_compiled"]:
+            result["baseline_compile_errors"] = _compile_errors(builds, inventory, baseline / "source")
             result.update(status="STATIC_BLOCKED", reason="baseline normal or instrumented compilation failed")
             return result
         stage = "repair"
@@ -289,6 +344,8 @@ def run(config, evaluation_manifest=None, progress=print):
             if settings["proposer"] == "replay" and index >= len(replay):
                 stop = "replay exhausted"
                 break
+            attempt_started = time.monotonic()
+            usage_before = proposer.usage() if proposer else None
             evidence = make_evidence(active / "source", inventory, cases, expected, current,
                                      history=history if not proposer or extended_feedback else None)
             completion = settings["max_completion_tokens"]
@@ -376,18 +433,13 @@ def run(config, evaluation_manifest=None, progress=print):
                     history.append({"attempt_id": index + 1, "rejection_reason": row["reason"][:500],
                                     "patch_diff": diff[:1500], "compiler_errors": errors})
                     history = history[-3:]
-                write_json(attempt / "decision.json", row)
-                if not config["artifacts"]["keep_rejected_candidates"]:
-                    staged = [attempt, *(attempt / "compile").glob("[0-9][0-9][0-9][0-9]")]
-                    for build_dir in staged:
-                        if (row["accepted"] or row.get("explored")) and build_dir.relative_to(attempt).as_posix() == row.get("build_artifact"):
-                            continue
-                        if (build_dir / "source").exists():
-                            shutil.rmtree(build_dir / "source")
-                        for profile in ("normal", "instrumented"):
-                            (build_dir / profile / "program").unlink(missing_ok=True)
+                row["elapsed_seconds"] = round(time.monotonic() - attempt_started, 3)
                 if proposer:
                     result["llm_usage"] = proposer.usage()
+                    row["llm_delta"] = _usage_delta(usage_before, result["llm_usage"])
+                write_json(attempt / "decision.json", row)
+                if not config["artifacts"]["keep_rejected_candidates"]:
+                    _clean_candidate(attempt, row)
             progress(("接受" if row["accepted"] else "探索" if row.get("explored") else "拒绝") + "：" + row["reason"])
             no_progress = 0 if row["accepted"] else no_progress + 1
             stop = "attempt budget exhausted"
@@ -399,21 +451,7 @@ def run(config, evaluation_manifest=None, progress=print):
         # No more proposals after this point, even if held-out evaluation fails.
         if evaluation_manifest:
             stage = "evaluation"
-            if digest(evaluation_manifest) != manifest["evaluation_manifest_sha256"]:
-                raise ValueError("evaluation manifest changed during repair")
-            heldout = load_cases(evaluation_manifest)
-            repair_inputs = {input_key(c) for c in cases}
-            if any(input_key(c) in repair_inputs for c in heldout):
-                raise ValueError("independent evaluation must not repeat repair inputs")
-            oracle, records = collect_reference(reference, heldout, config)
-            write_json(root / "evaluation_reference.json", records)
-            write_json(root / "evaluation_manifest.json", {"schema_version": 1, "cases": heldout})
-            evaluated = evaluate(best_builds(root), heldout, oracle, config)
-            result["evaluation_results"] = evaluated
-            if not failures(current) and not failures(evaluated):
-                result.update(status="TEST_VALIDATED", reason="repair and independent evaluation cases passed")
-            else:
-                result.update(status="PARTIAL" if result["accepted_count"] else "NO_PROGRESS", reason="remaining failures on repair or independent evaluation cases")
+            _evaluate_heldout(evaluation_manifest, manifest, cases, reference, root, config, result)
     except KeyboardInterrupt:
         result.update(status="CANCELLED", reason="cancelled; original source and accepted best snapshot retained")
     except TimeoutError as exc:

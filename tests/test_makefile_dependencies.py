@@ -16,7 +16,14 @@ import decompile_helper as dh
     reason="gcc or make is unavailable",
 )
 def test_header_change_forces_incremental_recompile(tmp_path):
-    for name in ["ghidra_types.h", "compat.h", "function_prototypes.h", "globals.h"]:
+    # 与 decompile_helper.write_makefile() 中的 -include 头文件清单保持一致
+    for name in [
+        "ghidra_types.h",
+        "compat.h",
+        "dynamic_imports.h",
+        "function_prototypes.h",
+        "globals.h",
+    ]:
         (tmp_path / name).write_text("", encoding="utf-8")
     (tmp_path / "main.c").write_text(
         "int main(void) { return 0; }\n", encoding="utf-8",
@@ -30,7 +37,9 @@ def test_header_change_forces_incremental_recompile(tmp_path):
     assert initial.returncode == 0, initial.stdout + initial.stderr
     dependency_file = tmp_path / "main.d"
     assert dependency_file.is_file()
-    assert "globals.h" in dependency_file.read_text(encoding="utf-8")
+    dep_text = dependency_file.read_text(encoding="utf-8")
+    assert "globals.h" in dep_text
+    assert "dynamic_imports.h" in dep_text
 
     (tmp_path / "globals.h").write_text(
         "#error globals header was recompiled\n", encoding="utf-8",

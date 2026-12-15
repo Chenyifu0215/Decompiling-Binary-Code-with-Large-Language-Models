@@ -373,7 +373,51 @@ def test_helper_subcommands_match_cli(tmp_path):
     w.close()
 
 
+def test_tree_preview_skips_binary_and_bounds_large_text(tmp_path):
+    from types import SimpleNamespace
+
+    w = _new_window()
+    try:
+        w.fs_model = SimpleNamespace(filePath=str)
+        w.proxy_model = SimpleNamespace(mapToSource=lambda index: index)
+        source = tmp_path / "large.c"
+        source.write_bytes(b"// line\n" * 65536 + b"hidden tail")
+        w.on_tree_clicked(source)
+        assert w.code_label.text() == str(source)
+        assert "已截断" in w.code_view.toPlainText()
+        assert "hidden tail" not in w.code_view.toPlainText()
+        binary = tmp_path / "program"
+        binary.write_bytes(b"ELF\x00payload")
+        w.on_tree_clicked(binary)
+        assert "二进制文件" in w.code_view.toPlainText()
+    finally:
+        w.close()
+
+
+def test_strict_link_gate_is_opt_in(tmp_path, monkeypatch):
+    monkeypatch.setattr(gui, "SETTINGS_PATH", tmp_path / "settings.json")
+    binary, work, _ = _fake_inputs(tmp_path)
+    w = _new_window()
+    dialog = gui.AdvancedDialog(w.settings, w)
+    try:
+        w.binary_paths = [binary]
+        w.work_dir = str(work)
+        captured = _capture_commands(w)
+        assert dialog.values()["pipe_run_link_stage"] is False
+        w.on_repair_all()
+        assert "--run-link-stage" not in captured[-1][1]
+        dialog._widgets["pipe_run_link_stage"][1].setChecked(True)
+        gui.save_gui_settings(dialog.values())
+        w.settings = gui.load_gui_settings()
+        w.on_repair_all()
+        assert captured[-1][1].count("--run-link-stage") == 1
+    finally:
+        dialog.close()
+        w.close()
+
+
 def test_advanced_dialog_values(tmp_path, monkeypatch):
+    _app()
     monkeypatch.setattr(gui, "save_gui_settings", lambda settings: None)
     dlg = gui.AdvancedDialog({
         "decomp_timeout": 12,

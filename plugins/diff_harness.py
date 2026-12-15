@@ -44,24 +44,13 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from build_utils import to_wsl
+
 # --------------------------------------------------------------------------- #
 # Constants
 # --------------------------------------------------------------------------- #
 
 IS_WINDOWS = platform.system() == "Windows"
-
-try:  # the project's canonical Windows -> WSL path translation
-    from orchestrator import to_wsl
-except Exception:  # pragma: no cover - defensive standalone fallback
-
-    def to_wsl(path):  # type: ignore[misc]
-        p = str(Path(path).resolve())
-        if platform.system() != "Windows":
-            return p
-        if len(p) >= 2 and p[1] == ":":
-            return "/mnt/" + p[0].lower() + p[2:].replace("\\", "/")
-        return p.replace("\\", "/")
-
 
 DEFAULT_TIMEOUT = 10.0
 REPORT_NAME = "diff_report.json"

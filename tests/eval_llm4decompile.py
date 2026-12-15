@@ -18,7 +18,7 @@
 
 用法：
     python tests/eval_llm4decompile.py \
-        --dataset "C:/ghidra/ghidra12.1/LLM4Decompile-main/legacy-test/decompile-eval-executable-gcc-ghidra.json"
+        --dataset "/path/to/LLM4Decompile/legacy-test/decompile-eval-executable-gcc-ghidra.json"
 """
 
 import argparse

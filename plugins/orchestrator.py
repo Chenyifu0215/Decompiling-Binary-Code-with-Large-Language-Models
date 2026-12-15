@@ -27,7 +27,6 @@ import concurrent.futures
 import hashlib
 import json
 import logging
-import platform
 import re
 import shlex
 import shutil
@@ -35,6 +34,8 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+from build_utils import default_make_cmd, to_wsl, write_json_atomic
 
 from patch import apply_patch_list, load_patches, save_patches
 
@@ -55,23 +56,10 @@ _UNDEF_FILE_RE = re.compile(r"([A-Za-z0-9_.\-]+\.(?:c|h)):\(")
 _MULTIDEF_RE = re.compile(r"multiple definition of [`']([^`']+)[`']")
 
 
-def to_wsl(path):
-    p = str(Path(path).resolve())
-    if platform.system() != "Windows":
-        return p
-    if len(p) >= 2 and p[1] == ":":
-        return "/mnt/" + p[0].lower() + p[2:].replace("\\", "/")
-    return p.replace("\\", "/")
-
-
 def compile_build(build_dir, make_cmd=None):
     """Run make in build_dir; return (ok, errors). Streams output in real time."""
     if make_cmd is None:
-        make_cmd = (
-            ["wsl", "make", "-C", to_wsl(build_dir), "-k", "-j"]
-            if platform.system() == "Windows"
-            else ["make", "-C", str(build_dir), "-k", "-j"]
-        )
+        make_cmd = default_make_cmd(build_dir)
     proc = subprocess.Popen(
         make_cmd,
         stdout=subprocess.PIPE,
@@ -225,8 +213,7 @@ def _patch_fingerprint(patches):
 
 def _write_report(path, report):
     if path:
-        Path(path).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n",
-                              encoding="utf-8")
+        write_json_atomic(path, report)
 
 
 def run_repair_loop(build_dir, patch_file, proposer, max_iter=10,

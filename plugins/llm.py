@@ -19,11 +19,17 @@ import concurrent.futures
 import hashlib
 import json
 import logging
+import math
 import os
+import random
 import re
+import threading
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
+from build_utils import write_json_atomic
 from patch import load_patches
 
 LOG = logging.getLogger("llm")
@@ -484,10 +490,70 @@ def _cache_store(key, data):
         return
     path = _cache_path(key)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        pass
+        write_json_atomic(path, data, indent=None)
+    except OSError as exc:
+        LOG.debug("LLM cache write skipped (%s): %s", path, exc)
+
+
+def _retry_settings():
+    try:
+        retries = max(0, int(os.environ.get("LLM_MAX_RETRIES", "2")))
+    except ValueError:
+        retries = 2
+    try:
+        base = float(os.environ.get("LLM_RETRY_BASE_DELAY", "1"))
+    except ValueError:
+        base = 1.0
+    return retries, max(0.0, base) if math.isfinite(base) else 1.0
+
+
+def _retry_after(headers):
+    try:
+        seconds = float(headers.get("Retry-After", "")) if headers else None
+    except (TypeError, ValueError):
+        return None
+    if seconds is not None and math.isfinite(seconds) and seconds >= 0:
+        return seconds
+    return None
+
+
+def _urlopen_with_retry(open_request, req, deadline, reserve_retry):
+    retries, delay = _retry_settings()
+    for attempt in range(retries + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("LLM request timeout budget exhausted")
+        try:
+            with open_request(req, timeout=remaining) as resp:
+                body = resp.read(4 * 1024 * 1024 + 1)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if attempt >= retries:
+                raise
+            wait = None
+            reason = type(exc).__name__
+            # HTTPError is a subclass of URLError.
+            if isinstance(exc, urllib.error.HTTPError):
+                if exc.code not in (429, 500, 502, 503, 504):
+                    raise
+                reason = f"HTTP {exc.code}"
+                if exc.code == 429:
+                    wait = _retry_after(exc.headers)
+            if wait is None:
+                wait = min(30.0, delay + random.uniform(0, min(0.5, delay * 0.25)))
+            if time.monotonic() + wait >= deadline:
+                raise
+            if reserve_retry is not None and not reserve_retry():
+                raise
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            LOG.warning("LLM %s, retry %d/%d in %.2fs", reason, attempt + 1, retries, wait)
+            if wait:
+                time.sleep(wait)
+            delay = min(30.0, delay * 2)
+        else:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("LLM response exceeded timeout budget")
+            return body
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -504,18 +570,23 @@ class LLMProposer:
         self.api_key = api_key or os.environ.get("LLM_API_KEY", "")
         self.model = model or os.environ.get("LLM_MODEL", "deepseek-chat")
         self.timeout = timeout
+        self.request_deadline = float("inf")
+        self.retry_reservation = None
         self.context_lines = max(1, int(context_lines))
+        self._stats_lock = threading.Lock()
         self.stats = {"calls": 0, "cache_hits": 0,
                       "prompt_tokens": 0, "completion_tokens": 0}
 
     def usage(self):
         """Token / cache counters accumulated by this proposer instance."""
-        return dict(self.stats)
+        with self._stats_lock:
+            return dict(self.stats)
 
     def _available(self):
         return bool(self.api_key)
 
     def _chat_json(self, system, user, max_tokens=None):
+        deadline = min(self.request_deadline, time.monotonic() + self.timeout)
         payload = {
             "model": self.model,
             "messages": [
@@ -539,7 +610,8 @@ class LLMProposer:
         ).hexdigest()
         cached = _cache_load(key)
         if cached is not None:
-            self.stats["cache_hits"] += 1
+            with self._stats_lock:
+                self.stats["cache_hits"] += 1
             LOG.info("LLM cache hit (model=%s key=%s)", self.model, key[:12])
             return cached
 
@@ -551,13 +623,13 @@ class LLMProposer:
                 "Authorization": "Bearer " + self.api_key,
             },
         )
-        self.stats["calls"] += 1
+        with self._stats_lock:
+            self.stats["calls"] += 1
         # Do not let extended feedback or credentials follow redirects to another URL.
         open_request = (urllib.request.build_opener(_NoRedirect).open
                         if system in (RUNTIME_PROMPT, RUNTIME_COMPILE_PROMPT) and self.runtime_feedback_enabled()
                         else urllib.request.urlopen)
-        with open_request(req, timeout=self.timeout) as resp:
-            raw_body = resp.read(4 * 1024 * 1024 + 1)
+        raw_body = _urlopen_with_retry(open_request, req, deadline, self.retry_reservation)
         if len(raw_body) > 4 * 1024 * 1024:
             raise RuntimeError("LLM response exceeds 4 MiB limit")
         body = json.loads(raw_body.decode("utf-8"))
@@ -571,7 +643,9 @@ class LLMProposer:
             count = usage.get(field) or 0
             if type(count) is not int or count < 0:
                 raise RuntimeError("LLM response contains invalid token count")
-            self.stats[field] += count
+        with self._stats_lock:
+            for field in ("prompt_tokens", "completion_tokens"):
+                self.stats[field] += usage.get(field) or 0
         LOG.info(
             "LLM usage: model=%s prompt=%s completion=%s total=%s (input chars=%d)",
             self.model, usage.get("prompt_tokens"),
@@ -590,7 +664,7 @@ class LLMProposer:
         try:
             data = json.loads(text)
         except json.JSONDecodeError as e:
-            raise RuntimeError("LLM returned non-JSON content: %r" % raw) from e
+            raise RuntimeError("LLM returned non-JSON content") from e
         _cache_store(key, data)
         return data
 
@@ -772,7 +846,8 @@ class LLMProposer:
         prompt = "\n".join(parts)
         try:
             data = self._chat_json(SIGNATURE_PROMPT, prompt)
-        except Exception:
+        except Exception as exc:
+            LOG.warning("LLM infer_signature_ex failed: %s", exc)
             return None
         return parse_signature_data(data)
 
@@ -794,7 +869,8 @@ class LLMProposer:
             data = self._chat_json(
                 SIGNATURE_BATCH_PROMPT,
                 json.dumps({"functions": functions}, ensure_ascii=False))
-        except Exception:
+        except Exception as exc:
+            LOG.warning("LLM infer_signatures_batch failed: %s", exc)
             return {}
         result = {}
         for entry in data.get("signatures", []) or []:
@@ -836,7 +912,8 @@ class LLMProposer:
             data = self._chat_json(
                 TYPE_FIX_BATCH_PROMPT,
                 json.dumps({"functions": functions}, ensure_ascii=False))
-        except Exception:
+        except Exception as exc:
+            LOG.warning("LLM infer_type_fixes_batch failed: %s", exc)
             return {}
         result = {}
         for entry in data.get("functions", []) or []:
@@ -859,7 +936,8 @@ class LLMProposer:
         ) % (func_name, c_code, asm, xrefs, err_lines)
         try:
             data = self._chat_json(TYPE_FIX_PROMPT, prompt)
-        except Exception:
+        except Exception as exc:
+            LOG.warning("LLM infer_type_fixes failed: %s", exc)
             return None
         patches = data.get("patches", [])
         if not isinstance(patches, list) or not patches:
