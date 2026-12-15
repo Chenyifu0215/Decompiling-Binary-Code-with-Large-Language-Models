@@ -942,7 +942,7 @@ class TestEndToEnd:
             make_cmd = ["make", "-C", build_dir]
         r2 = subprocess.run(make_cmd, capture_output=True, text=True,
                             encoding="utf-8", errors="replace")
-        assert r2.returncode == 0, "make 失败:\n" + r2.stdout[-2000:]
+        assert r2.returncode == 0, "make 失败:\n" + r2.stderr[-2000:] + r2.stdout[-2000:]
         assert os.path.isfile(os.path.join(build_dir, "rebuilt.exe"))
 
     def test_generated_headers_contain_expected_types(self, tmp_path):

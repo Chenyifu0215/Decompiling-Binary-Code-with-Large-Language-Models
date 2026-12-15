@@ -330,6 +330,7 @@ def test_overrides_block_function_intrinsic_and_proto_fallbacks(tmp_path):
         "extern unsigned long long helper_generic(void);\n",
     )
     (build / "main.c").write_text(
+        '#include "function_prototypes.h"\n'
         "int main(void)\n"
         "{\n"
         "    return (int)(SUB168(0, 0) + FUN_00123450()\n"

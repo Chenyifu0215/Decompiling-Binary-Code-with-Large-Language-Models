@@ -238,6 +238,8 @@ Linux 下可直接编译：
 make -C ignore/generated/decomp_build/sample_build
 ```
 
+GCC 14 起，整数与指针之间的隐式转换、不兼容指针类型会默认导致编译失败。生成的 Makefile 用 `PSEUDOC_COMPAT` 将这两类诊断降为警告，沿用 GCC 13 对伪 C 的处理方式。原有的 `-w` 会隐藏警告。需要按新版 GCC 默认规则检查类型时，在生成的工程中运行 `make -B PSEUDOC_COMPAT=` 强制重新编译。编译通过仍需验证运行行为。
+
 生成的 Makefile 会记录源码对生成头文件的依赖；修改 `globals.h`、函数原型或兼容头后，普通增量 `make` 会重新编译受影响的目标文件。
 
 如果拥有 GNU ld map 文件，可以在生成工程时传入 `--map <文件>`，用于过滤静态链接进二进制的系统库函数。各个独立子命令如下：

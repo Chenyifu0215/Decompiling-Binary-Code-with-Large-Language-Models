@@ -178,7 +178,12 @@ def test_timeout_kills_descendants(tmp_path):
     assert result["state"] == "timeout"
     pid = int(decode(result["stdout"]))
     stat = Path("/proc") / str(pid) / "stat"
-    assert not stat.exists() or stat.read_text().split()[2] == "Z"
+    # The kernel can reap the child between checking /proc and reading it.
+    try:
+        state = stat.read_text().split()[2]
+    except (FileNotFoundError, ProcessLookupError):
+        return
+    assert state == "Z"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="POSIX runner")

@@ -2279,7 +2279,9 @@ def write_dynamic_imports(binary, decomp_dir, out_path, files=None):
 def write_makefile(out_dir, c_files, exe_name):
     lines = [
         "CC = gcc",
-        "CFLAGS = -std=gnu11 -w -MMD -MP -include ghidra_types.h -include compat.h -include dynamic_imports.h -include function_prototypes.h -include globals.h -I.",
+        # Preserve the GCC 13 build policy for partially typed Ghidra output.
+        "PSEUDOC_COMPAT ?= -Wno-error=int-conversion -Wno-error=incompatible-pointer-types",
+        "CFLAGS = -std=gnu11 -w $(PSEUDOC_COMPAT) -MMD -MP -include ghidra_types.h -include compat.h -include dynamic_imports.h -include function_prototypes.h -include globals.h -I.",
         "SRCS = %s" % " ".join(c_files),
         "OBJS = $(SRCS:.c=.o)",
         "DEPS = $(OBJS:.o=.d)",

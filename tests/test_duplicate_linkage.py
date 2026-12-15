@@ -16,7 +16,7 @@ def test_duplicate_function_keeps_one_external_owner(tmp_path):
     sources = {
         "helper_1000.c": "int helper(void)\n{\n  return 7;\n}\n",
         "helper_2000.c": "int helper(void)\n{\n  return 9;\n}\n",
-        "caller.c": "int main(void)\n{\n  return helper() == 7 ? 0 : 1;\n}\n",
+        "caller.c": "int helper(void);\nint main(void)\n{\n  return helper() == 7 ? 0 : 1;\n}\n",
     }
     paths = []
     for filename, source in sources.items():
