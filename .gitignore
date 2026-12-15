@@ -50,6 +50,8 @@ patches.json
 compile_feedback/
 pipeline_summary.json
 dynamic_result.json
+semantic_result.json
+*.semantic_result.json
 *.dynamic_result.json
 
 # Ghidra 默认在输入旁生成的项目数据库

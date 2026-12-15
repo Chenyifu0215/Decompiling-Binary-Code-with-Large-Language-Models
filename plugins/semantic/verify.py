@@ -1,0 +1,143 @@
+"""Semantic candidates must keep every development case green."""
+from collections import Counter
+import difflib
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+
+def stage_verified_file_candidate(
+    baseline_source: Path,
+    attempt_dir: Path,
+    expected_inventory: Dict[str, str],
+    relative_file: str,
+    new_file_bytes: bytes,
+) -> Tuple[Path, str]:
+    """在全新的 attempt_dir/source 中冻结副本并写入已通过 Alpha-等价校验的候选文件。"""
+    from dynamic.workspace import snapshot
+
+    candidate_source = Path(attempt_dir) / "source"
+    actual_inventory = snapshot(Path(baseline_source), candidate_source)
+    if actual_inventory != expected_inventory:
+        raise ValueError("baseline snapshot changed unexpectedly")
+    if relative_file not in actual_inventory:
+        raise ValueError(f"target file not in snapshot allowlist: {relative_file}")
+
+    target_path = candidate_source / relative_file
+    old_text = target_path.read_text(encoding="utf-8", errors="replace")
+    temporary = target_path.with_suffix(".tmp")
+    temporary.write_bytes(new_file_bytes)
+    temporary.replace(target_path)
+    new_text = target_path.read_text(encoding="utf-8", errors="replace")
+
+    diff = "".join(
+        difflib.unified_diff(
+            old_text.splitlines(True),
+            new_text.splitlines(True),
+            fromfile="before/" + relative_file,
+            tofile="after/" + relative_file,
+        )
+    )
+    if not diff:
+        raise ValueError("candidate produced empty diff")
+    return candidate_source, diff
+
+
+def check_proto_non_regression(baseline_source: Path, candidate_source: Path) -> Dict[str, object]:
+    """当工程包含 function_prototypes.h 时检查是否引入新增原型不匹配。"""
+    if not (candidate_source / "function_prototypes.h").is_file():
+        return {"status": "skipped", "reason": "no function_prototypes.h in snapshot"}
+
+    import proto_check
+
+    before = proto_check.check_build(baseline_source)["mismatches"]
+    after = proto_check.check_build(candidate_source)["mismatches"]
+
+    def _sig(m: dict) -> tuple:
+        return (m["file"], m["callee"], m["expected"], m["actual"], m["kind"])
+
+    existing = Counter(map(_sig, before))
+    new_mismatches = []
+    for mismatch in after:
+        key = _sig(mismatch)
+        if existing[key]:
+            existing[key] -= 1
+        else:
+            new_mismatches.append(mismatch)
+    return {
+        "status": "failed" if new_mismatches else "passed",
+        "before_count": len(before),
+        "after_count": len(after),
+        "new_mismatches": new_mismatches,
+    }
+
+
+def verify_semantic_candidate(
+    baseline_source: Path,
+    candidate_source: Path,
+    attempt_dir: Path,
+    config: dict,
+    cases: List[dict],
+    expected: dict,
+    baseline_results: dict,
+) -> Dict[str, object]:
+    """语义优化专用门禁：要求基线全过、双构建全过、零新增原型错、零行为/Sanitizer 退化。"""
+    from dynamic.builder import compile_profiles
+    from dynamic.oracle import evaluate
+    from dynamic.validator import failures
+
+    ids = {case["id"] for case in cases}
+    if not ids or set(baseline_results) != ids or set(expected) != ids:
+        return {"verdict": "INCOMPLETE_EVIDENCE", "reason": "missing baseline or oracle coverage"}
+    if failures(baseline_results):
+        return {"verdict": "NEEDS_REPAIR", "reason": "baseline has failing cases; run dynamic repair first"}
+
+    proto_res = check_proto_non_regression(baseline_source, candidate_source)
+    if proto_res["status"] == "failed":
+        return {"verdict": "PROTO_REGRESSION", "reason": "new prototype mismatches introduced", "proto": proto_res}
+
+    builds = compile_profiles(candidate_source, Path(attempt_dir), config)
+    if set(builds) != {"normal", "instrumented"} or not all(row["ok"] for row in builds.values()):
+        return {"verdict": "BUILD_FAILED", "reason": "normal or instrumented compilation failed", "builds": builds}
+
+    candidate_results = evaluate(builds, cases, expected, config)
+    if set(candidate_results) != ids or failures(candidate_results):
+        return {
+            "verdict": "REGRESSION",
+            "reason": "behavior mismatch or sanitizer issue on dev cases",
+            "cases": candidate_results,
+            "proto": proto_res,
+        }
+
+    return {
+        "verdict": "ACCEPTED_DEV",
+        "reason": "alpha-equivalent, dual-build green, zero dev-case regression",
+        "builds": builds,
+        "cases": candidate_results,
+        "proto": proto_res,
+    }
+
+
+def verify_local_edit(original, candidate, func, suggestions):
+    """Verify both directions: undo names and account for every changed byte."""
+    from .operator import check_alpha_equivalence
+
+    reverse = {}
+    spans = []
+    for item in suggestions:
+        binding = func.symbols[item["symbol"]]
+        replacement = item["name"].encode("ascii")
+        reverse[replacement] = binding.name.encode("ascii")
+        spans.extend((s.start, s.end, replacement) for s in binding.ref_spans)
+    start, end = func.func_span.start, func.func_span.end
+    new_end = end + len(candidate) - len(original)
+    if not check_alpha_equivalence(original, candidate, (start, end), (start, new_end), reverse):
+        return False
+    old_pos = new_pos = 0
+    for left, right, name in sorted(spans):
+        if not start <= left < right <= end or left < old_pos:
+            return False
+        offset = new_pos + left - old_pos
+        if original[old_pos:left] != candidate[new_pos:offset] or not candidate.startswith(name, offset):
+            return False
+        old_pos, new_pos = right, offset + len(name)
+    return bool(spans) and original[old_pos:] == candidate[new_pos:]

@@ -20,6 +20,7 @@
 | 静态修复工具链 `plugins/fix_*.py` | ✅ | 冲突、未声明、参数数、类型、位运算、LLM 签名/类型修复 |
 | 一键修复 `plugins/repair_pipeline.py` | ✅ | 跳转表→工程→冲突→签名→类型→规则→静态→编译 |
 | 静态修复闭环 `plugins/orchestrator.py` | ✅ | 编译—报错—补丁—重编译，多指标接受与回滚 |
+| [多角色语义优化](docs/usage/semantic_refine.md) | ✅ | 独立 CLI，支持离线回放和模型建议，可验证局部变量改名 |
 | 桌面界面 `plugins/decompile_gui.py` | ✅ | 反编译、签名、类型、工程生成、静态修复和动态修复入口 |
 
 > 本项目的收敛标准是“生成代码能编译并链接出 `rebuilt.exe`”：`orchestrator.py` 在某一轮 `make` 返回 0 时判定成功，命令以退出码 `0` 结束。这只是静态判据——能编译链接不等同于与原二进制运行行为一致，复杂类型、跳转表、静态链接运行库和被优化掉的语义仍可能需要人工分析与动态验证（`rebuilt.exe` 也可能启动即崩溃）。
@@ -149,7 +150,8 @@ LLM 修复仍需自行设置 `LLM_API_KEY`（以及可选的 `LLM_BASE_URL`、`L
 │   ├── fix_conflicts.py           # 系统头冲突修复
 │   ├── link_stage.py              # 严格链接门禁
 │   ├── diff_harness.py            # 运行时差分验证
-│   └── dynamic_repair.py          # 动态修复 V1 入口
+│   ├── dynamic_repair.py          # 动态修复 V1 入口
+│   └── semantic_refine.py         # 多角色语义优化入口
 ├── tests/                        # 测试代码和固定样本
 ├── ignore/                       # 本地环境与生成物，不进 Git
 ├── README.md

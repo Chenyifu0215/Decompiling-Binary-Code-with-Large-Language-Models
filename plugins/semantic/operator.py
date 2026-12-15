@@ -1,0 +1,153 @@
+from dataclasses import dataclass
+import hashlib
+import re
+from typing import Dict, List, Optional, Tuple
+
+from .analyzer import C_KEYWORDS, GHIDRA_PLACEHOLDER_RE, FunctionAnalysis, mask_noncode_bytes
+
+VALID_LOCAL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
+
+
+@dataclass
+class RenameResult:
+    new_source_bytes: bytes
+    applied_renames: List[Dict[str, object]]  # 符号级审计日志
+    alpha_equivalent: bool
+
+
+def validate_candidate_name(name: str, occupied: set[str], macros: set[str]) -> Optional[str]:
+    if not isinstance(name, str) or not VALID_LOCAL_NAME_RE.fullmatch(name):
+        return f"invalid_identifier_style:{name!r}"
+    if name.startswith("__") or (name.startswith("_") and len(name) > 1 and name[1].isupper()):
+        return f"reserved_c_identifier:{name}"
+    if name in C_KEYWORDS:
+        return f"c_keyword_collision:{name}"
+    if GHIDRA_PLACEHOLDER_RE.match(name):
+        return f"placeholder_name_rejected:{name}"
+    if name in macros:
+        return f"macro_collision:{name}"
+    if name in occupied:
+        return f"scope_name_collision:{name}"
+    return None
+
+
+def check_alpha_equivalence(
+    before_bytes: bytes,
+    after_bytes: bytes,
+    before_func_span: Tuple[int, int],
+    after_func_span: Tuple[int, int],
+    reverse_map: Dict[bytes, bytes],
+) -> bool:
+    """将候选函数中新名称反向映射回旧名称，验证 Token 序列与原函数 100% 一致。
+
+    同时验证函数外部字节完全未被改动。
+    """
+    b_start, b_end = before_func_span
+    a_start, a_end = after_func_span
+    if not (0 <= b_start <= b_end <= len(before_bytes) and 0 <= a_start <= a_end <= len(after_bytes)):
+        return False
+    # 1. 函数外部字节必须逐字节相同
+    if before_bytes[:b_start] != after_bytes[:a_start]:
+        return False
+    if before_bytes[b_end:] != after_bytes[a_end:]:
+        return False
+
+    # 2. 函数内部词法 Token 反向归一化后必须完全一致
+    candidate = after_bytes[a_start:a_end]
+    masked, _ = mask_noncode_bytes(candidate)
+    restored = bytearray()
+    cursor = 0
+    for token in re.finditer(rb"\b[A-Za-z_]\w*\b", masked):
+        restored.extend(candidate[cursor:token.start()])
+        restored.extend(reverse_map.get(token[0], token[0]))
+        cursor = token.end()
+    restored.extend(candidate[cursor:])
+    return restored == before_bytes[b_start:b_end]
+
+
+def apply_local_renames(
+    source_bytes: bytes,
+    analysis: FunctionAnalysis,
+    plan: Dict[str, object],
+    suggestions: List[Dict[str, str]],
+) -> RenameResult:
+    """确定性执行局部变量改名，并在返回前强制通过 Alpha-等价自检。"""
+    current_sha = hashlib.sha256(source_bytes).hexdigest()
+    if current_sha != analysis.source_sha256 or current_sha != plan.get("source_hash"):
+        raise ValueError("source_hash_mismatch: snapshot changed since planning")
+    if plan.get("file", analysis.file_path) != analysis.file_path or plan.get("operation") != "rename_local" or plan.get("function") != analysis.name:
+        raise ValueError("plan_mismatch: operation or function does not match analysis")
+
+    allowed = set(plan.get("allowed") or [])
+    if not allowed.issubset(set(analysis.symbols)):
+        raise ValueError("plan_contains_unbound_symbol")
+
+    occupied = set(analysis.visible_identifiers) | set(analysis.params)
+    edits: List[Tuple[int, int, bytes]] = []
+    seen_symbols: set[str] = set()
+    reverse_map: Dict[bytes, bytes] = {}
+    audit_log: List[Dict[str, object]] = []
+
+    for item in suggestions:
+        if not isinstance(item, dict) or set(item) != {"symbol", "name", "evidence"}:
+            raise ValueError("advice_schema_violation: unexpected or missing keys")
+        sym_id = item["symbol"]
+        new_name = item["name"]
+        evidence = item["evidence"]
+        if not isinstance(sym_id, str) or sym_id not in allowed or sym_id in seen_symbols:
+            raise ValueError(f"unauthorized_or_duplicate_symbol:{sym_id}")
+        if not isinstance(evidence, str) or not evidence.strip():
+            raise ValueError(f"empty_evidence:{sym_id}")
+        binding = analysis.symbols[sym_id]
+        if new_name == binding.name:
+            raise ValueError(f"noop_rename:{sym_id}")
+        err = validate_candidate_name(new_name, occupied, analysis.macros)
+        if err:
+            raise ValueError(err)
+
+        seen_symbols.add(sym_id)
+        occupied.add(new_name)
+        old_b = binding.name.encode("ascii")
+        new_b = new_name.encode("ascii")
+        reverse_map[new_b] = old_b
+
+        for span in binding.ref_spans:
+            if source_bytes[span.start : span.end] != old_b:
+                raise ValueError(f"binding_offset_invalid:{sym_id}@{span.start}")
+            edits.append((span.start, span.end, new_b))
+
+        audit_log.append({
+            "symbol": sym_id,
+            "old_name": binding.name,
+            "new_name": new_name,
+            "occurrences": len(binding.ref_spans),
+            "evidence": evidence.strip(),
+        })
+
+    if not edits:
+        raise ValueError("no_effective_edits")
+
+    # 按字节位置逆序编辑，避免长度变化影响前面的偏移
+    buf = bytearray(source_bytes)
+    delta_total = 0
+    for start, end, repl in sorted(edits, key=lambda x: x[0], reverse=True):
+        buf[start:end] = repl
+        delta_total += len(repl) - (end - start)
+
+    new_bytes = bytes(buf)
+    after_span = (analysis.func_span.start, analysis.func_span.end + delta_total)
+    alpha_ok = check_alpha_equivalence(
+        source_bytes,
+        new_bytes,
+        (analysis.func_span.start, analysis.func_span.end),
+        after_span,
+        reverse_map,
+    )
+    if not alpha_ok:
+        raise ValueError("alpha_equivalence_failed: unintended structural change detected")
+
+    return RenameResult(
+        new_source_bytes=new_bytes,
+        applied_renames=audit_log,
+        alpha_equivalent=True,
+    )
