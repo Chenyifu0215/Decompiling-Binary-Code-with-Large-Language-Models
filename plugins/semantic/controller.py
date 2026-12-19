@@ -92,7 +92,7 @@ def _clean_rejected_attempt(attempt_dir, row, keep_rejected=False):
             (directory / "program").unlink(missing_ok=True)
 
 
-def attempt(root, result, advisor, selected, config, cases, expected, builds):
+def attempt(root, result, advisor, selected, config, cases, expected, builds, preprocess_cache=None):
     started = time.monotonic()
     before = advisor.usage()
     func, plan = selected
@@ -127,7 +127,8 @@ def attempt(root, result, advisor, selected, config, cases, expected, builds):
         if inventory(staged) != intended:
             raise ValueError("candidate changed during staging")
         checks["preprocessing"] = check_preprocessed(
-            source, staged, func, config, builds, None if comments else edit.applied_renames)
+            source, staged, func, config, builds, None if comments else edit.applied_renames,
+            baseline_cache=preprocess_cache)
         predicate = "unchanged" if comments else "equivalent"
         if not all(item[predicate] for item in checks["preprocessing"].values()):
             raise ValueError("preprocessed code changed")
@@ -140,6 +141,9 @@ def attempt(root, result, advisor, selected, config, cases, expected, builds):
                 raise ValueError("candidate changed during verification")
             with runtime.commit_without_interrupts():
                 runtime.promote(directory, root)
+                # Another compilation unit may include the modified source.
+                if preprocess_cache is not None:
+                    preprocess_cache.clear()
                 result["best_source_sha256"] = hashes
                 row["status"] = "ACCEPTED"
                 if comments:
@@ -199,7 +203,7 @@ def run(args):
     root.mkdir(parents=True)
     (root / "attempts").mkdir()
     baseline = root / "baseline"
-    result = dict(schema_version=1, run_dir=str(root), status="UNVERIFIED", reason="",
+    result = dict(schema_version=1, run_dir=str(root), operation=args.operations, status="UNVERIFIED", reason="",
                   attempts=[], llm_requests=0, reserved_tokens=0, best_source_sha256={})
     advisor = None
     started = time.monotonic()
@@ -207,6 +211,9 @@ def run(args):
     restore = runtime.install_deadline(args.max_seconds)
     try:
         analyzer = make_analyzer(args.analyzer)
+        if hasattr(analyzer, "parse_errors"):
+            result["clang_parse_errors"] = analyzer.parse_errors
+            result["clang_fallback_on_error"] = analyzer.fallback_on_error
         if args.mode == "llm":
             advisor = LLMAdvisor(config, result, model=getattr(args, "model", None),
                                  base_url=getattr(args, "base_url", None))
@@ -232,13 +239,14 @@ def run(args):
         if args.mode == "replay":
             advisor = ReplayAdvisor(root / "inputs/replay.json")
         processed = set()
+        preprocess_cache = {}
         for _ in range(args.max_attempts):
             selected = select(root / "best/source", config["build"]["sources"], analyzer, processed,
                               build_config=config["build"], operation=args.operations)
             if not selected:
                 break
             processed.add((selected[0].file_path, selected[0].name))
-            attempt(root, result, advisor, selected, config, cases, expected, builds)
+            attempt(root, result, advisor, selected, config, cases, expected, builds, preprocess_cache)
             if result.get("budget_exhausted"):
                 break
         if inventory(root / "best/source") != result["best_source_sha256"]:

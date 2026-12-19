@@ -9,7 +9,7 @@ from dynamic.workspace import digest
 
 
 def load_upstream_dynamic_run(run_dir: Path) -> Dict[str, object]:
-    """加载并校验一次动态修复运行目录，返回语义阶段所需的只读上下文。"""
+    """加载并校验一次动态修复或上游语义优化运行目录，返回当前阶段所需的只读上下文。"""
     run_dir = Path(run_dir).resolve()
     manifest_path = run_dir / "manifest.json"
     results_path = run_dir / "results.json"
@@ -30,8 +30,8 @@ def load_upstream_dynamic_run(run_dir: Path) -> Dict[str, object]:
         raise ValueError("upstream results.json missing best_source_sha256")
 
     # 校验 best/source 与 results.json 记录一致（注意：不是 manifest.source_sha256）
-    if results.get("status") not in ("TEST_VALIDATED", "REPAIR_TESTS_PASSED"):
-        raise ValueError("upstream dynamic run did not pass")
+    if results.get("status") not in ("TEST_VALIDATED", "REPAIR_TESTS_PASSED", "SEMANTIC_VALIDATED", "DEV_VALIDATED"):
+        raise ValueError("upstream run did not pass")
     fixed = (manifest_path, results_path, best_source.parent, best_source, ref_bin.parent, ref_bin, repair_manifest)
     if any(p.is_symlink() for p in fixed) or any(p.is_symlink() for p in best_source.rglob("*")):
         raise ValueError("upstream artifacts must not be symlinks")

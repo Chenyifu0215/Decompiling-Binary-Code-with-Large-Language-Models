@@ -132,7 +132,8 @@ def verify_local_edit(original, candidate, func, suggestions):
     new_end = end + len(candidate) - len(original)
     if not check_alpha_equivalence(original, candidate, (start, end), (start, new_end), reverse):
         return False
-    old_pos = new_pos = 0
+    # Alpha verification already compared the full prefix and suffix.
+    old_pos = new_pos = start
     for left, right, name in sorted(spans):
         if not start <= left < right <= end or left < old_pos:
             return False
@@ -140,7 +141,25 @@ def verify_local_edit(original, candidate, func, suggestions):
         if original[old_pos:left] != candidate[new_pos:offset] or not candidate.startswith(name, offset):
             return False
         old_pos, new_pos = right, offset + len(name)
-    return bool(spans) and original[old_pos:] == candidate[new_pos:]
+    return bool(spans) and original[old_pos:end] == candidate[new_pos:new_end]
+
+
+def _matches_insertions(before, after, edits, *, masked=False):
+    """Compare unchanged byte ranges directly, including the final suffix."""
+    view = memoryview(before)
+    cursor = offset = 0
+    for pos, block, _ in edits:
+        if not after.startswith(view[cursor:pos], cursor + offset):
+            return False
+        start = pos + offset
+        if masked:
+            if not after[start:start + len(block)].isspace():
+                return False
+        elif not after.startswith(block, start):
+            return False
+        cursor = pos
+        offset += len(block)
+    return len(after) == len(before) + offset and after.endswith(view[cursor:])
 
 
 def verify_comment_edit(original, candidate, func, advice):
@@ -152,18 +171,13 @@ def verify_comment_edit(original, candidate, func, advice):
         edits = comment_insertions(original, func, advice)
     except ValueError:
         return False
-    restored = bytearray(candidate)
-    offset = 0
-    for pos, block, _ in edits:
-        if not candidate.startswith(block, pos + offset):
-            return False
-        del restored[pos:pos + len(block)]
-        offset += len(block)
-    if restored != original:
+    if not _matches_insertions(original, candidate, edits):
         return False
+    # Each inserted line must mask to whitespace. Comparing unchanged ranges
+    # avoids allocating a list of every token in both translation units.
     before = mask_noncode_bytes(original)[0]
     after = mask_noncode_bytes(candidate)[0]
-    return before.split() == after.split()
+    return _matches_insertions(before, after, edits, masked=True)
 
 
 def _expanded_rename_matches(before, after, function, renames):
@@ -181,8 +195,13 @@ def _expanded_rename_matches(before, after, function, renames):
     if len(matches) != 1:
         return False
     left, right = matches[0]
+    # Only the target function can change. Compare the rest without copying
+    # the entire preprocessed translation unit into the restoration buffer.
+    view = memoryview(after)
+    if not before.startswith(view[:left]) or not before.endswith(view[right:]):
+        return False
     restored = bytearray()
-    cursor = 0
+    cursor = left
     for token in _IDENT_RE.finditer(masked, left, right):
         if token[0] not in reverse and token[0] not in old_names:
             continue
@@ -194,14 +213,25 @@ def _expanded_rename_matches(before, after, function, renames):
         restored.extend(after[cursor:token.start()])
         restored.extend(reverse[token[0]])
         cursor = token.end()
-    restored.extend(after[cursor:])
-    return restored == before
+    restored.extend(view[cursor:right])
+    original_end = len(before) - (len(after) - right)
+    return left + len(restored) == original_end and before.startswith(restored, left)
 
 
-def check_preprocessed(before, after, func, config, builds, renames=None):
-    """Check actual macro expansion (including __LINE__) before accepting comments."""
-    import hashlib
+def _preprocess_unit(argv, directory, config, timeout_seconds, profile):
     from dynamic.runner import run_process, remaining_timeout, decode
+
+    timeout = remaining_timeout(config, timeout_seconds)
+    result = run_process(argv, directory, timeout, 32 * 1024 * 1024)
+    if result["state"] != "exited" or result["exit_code"] != 0:
+        raise ValueError(f"{profile} preprocessing failed or exceeded limits")
+    lines = decode(result["stdout"]).splitlines()
+    return b"\n".join(line for line in lines if line.strip())
+
+
+def check_preprocessed(before, after, func, config, builds, renames=None, baseline_cache=None):
+    """Check actual macro expansion (including __LINE__) before accepting edits."""
+    import hashlib
 
     build = config["build"]
     checks = {}
@@ -210,15 +240,18 @@ def check_preprocessed(before, after, func, config, builds, renames=None):
         compile_args = builds[profile]["argv"]
         first_unit = compile_args.index("./" + build["sources"][0])
         argv = compile_args[:first_unit] + ["-E", "-P", "./" + func.file_path]
-        outputs = []
-        for directory in (before, after):
-            timeout = remaining_timeout(config, build["timeout_seconds"])
-            result = run_process(argv, directory, timeout, 32 * 1024 * 1024)
-            if result["state"] != "exited" or result["exit_code"] != 0:
-                raise ValueError(f"{profile} preprocessing failed or exceeded limits")
-            lines = decode(result["stdout"]).splitlines()
-            content = b"\n".join(line for line in lines if line.strip())
-            outputs.append(content)
+        cache_key = (profile, func.file_path, func.source_sha256)
+        if baseline_cache is not None and cache_key in baseline_cache:
+            before_out = baseline_cache[cache_key]
+        else:
+            before_out = _preprocess_unit(argv, before, config, build["timeout_seconds"], profile)
+            if baseline_cache is not None:
+                # A single preprocessed unit can approach 32 MiB per profile.
+                if sum(map(len, baseline_cache.values())) + len(before_out) > 64 * 1024 * 1024:
+                    baseline_cache.clear()
+                baseline_cache[cache_key] = before_out
+        after_out = _preprocess_unit(argv, after, config, build["timeout_seconds"], profile)
+        outputs = [before_out, after_out]
         hashes = [hashlib.sha256(data).hexdigest() for data in outputs]
         check = dict(before=hashes[0], after=hashes[1], unchanged=hashes[0] == hashes[1])
         if renames:

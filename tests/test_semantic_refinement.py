@@ -387,6 +387,18 @@ def test_splicing_is_local_to_function(newline):
     assert not skip.symbols and "y" in skip.skipped_symbols
 
 
+@pytest.mark.parametrize("statement", [b'__asm__("nop");', b"\n  #define FLAG 1\n"])
+def test_rename_guard_stays_within_function(statement):
+    raw = (b'int first(){int x=1; puts("asm"); return x;}\n'
+           b'int middle(){int y=2;' + statement + b'return y;}\n'
+           b'int last(){int z=3; return z;}\n')
+    first, middle, last = analyzer.FallbackCAnalyzer().analyze_file(raw, "a.c")
+    assert first.symbols["v1"].name == "x"
+    assert not middle.symbols
+    assert middle.skipped_symbols["y"] == "unsupported_preprocessing_or_assembly"
+    assert last.symbols["v1"].name == "z"
+
+
 def test_compile_args_and_priority(tmp_path):
     from semantic.referee import select
 
@@ -551,6 +563,14 @@ def test_comment_replay(project, case):
     assert metrics["renamed_symbols_count"] == 0
     assert metrics["commented_functions_count"] == int(case in ("normal", "revert"))
     assert metrics["active_commented_functions_count"] == int(case == "normal")
+    assert not (root / "accepted_renames.jsonl").exists()
+    records = [json.loads(line) for line in (root / "accepted_comments.jsonl").read_text().splitlines()]
+    if case in ("normal", "revert"):
+        assert [(item["line"], item["comment"]) for item in records] == [(0, "读取元素个数"), (2, "解析参数")]
+        assert all(item["file"] == "main.c" and item["function"] == "main" and item["attempt"] == "0001"
+                   and item["active_in_best"] is (case == "normal") for item in records)
+    else:
+        assert not records
     if case == "normal":
         assert "/* 读取元素个数 */\nint main" in best and "    /* 解析参数 */\n    int n" in best
     else:
@@ -645,3 +665,245 @@ def test_preprocessor_rejects_hidden_name_changes(project, header, statement):
     assert result["attempts"][0]["reason"] == "preprocessed code changed"
     assert (root / "best/source/main.c").read_bytes() == source.read_bytes()
     assert not (root / "attempts/0001/normal/program").exists()
+
+
+def test_comment_slashes_and_path_boundaries():
+    for text in ("Handle I/O error", "Check read/write mode", "Return true/false (1/0)",
+                 "Parse argc/argv", "UTF-8/ASCII"):
+        assert operator.validate_comment_text(text) == text
+    for text in ("return 0;", "/tmp/file.c", r"C:\a\b.c", "C:/a", r"dir\file.c",
+                 "a/b/c.c", "./a.c", "../x.c", "~/x", "open (/tmp)", "dir/file.c", "a//b"):
+        with pytest.raises(ValueError):
+            operator.validate_comment_text(text)
+
+
+@pytest.mark.parametrize("evaluated", [True, False])
+def test_semantic_run_chaining(project, evaluated):
+    base, argv = project
+    first = controller.run(parse_args(argv if evaluated else argv[:6] + argv[8:]))
+    assert first["status"] == ("SEMANTIC_VALIDATED" if evaluated else "DEV_VALIDATED")
+    upstream = Path(first["run_dir"])
+    original = (upstream / "best/source/main.c").read_bytes()
+    assert b"int count =" in original
+    (base / "names.json").write_text(json.dumps({"main": dict(summary="Handle I/O", line_comments=[])}))
+    args = parse_args(["--dynamic-run", str(upstream), *argv[2:], "--operations", "add_comments"])
+    second = controller.run(args)
+    assert second["status"] == "SEMANTIC_VALIDATED", second["reason"]
+    root = Path(second["run_dir"])
+    final = (root / "best/source/main.c").read_bytes()
+    assert b"/* Handle I/O */" in final and b"int count =" in final
+    assert (upstream / "best/source/main.c").read_bytes() == original
+    assert json.loads((root / "manifest.json").read_text())["upstream_run_id"] == upstream.name
+    (upstream / "best/source/main.c").write_bytes(original + b" ")
+    with pytest.raises(ValueError, match="SHA-256"):
+        controller.run(args)
+
+
+def test_fixed_width_and_file_bindings():
+    types = ["uint32_t", "int64_t", "FILE *", "ptrdiff_t", "int8_t", "uint8_t",
+             "int16_t", "uint16_t", "int32_t", "uint64_t"]
+    raw = ("void f(){" + "".join(f"{t} local_{i}; use(local_{i});" for i, t in enumerate(types)) + "}").encode()
+    f = analyzer.FallbackCAnalyzer().analyze_file(raw, "f.c")[0]
+    assert [s.name for s in f.symbols.values()] == [f"local_{i}" for i in range(len(types))]
+    for binding in f.symbols.values():
+        assert [raw[r.start:r.end] for r in binding.ref_spans] == [binding.name.encode()] * 2
+
+
+def test_numbered_source_keeps_long_last_line():
+    from semantic.advisor import numbered_source
+
+    for prefix in (b"int f(){", b"int f(){\n"):
+        result = numbered_source(prefix + b" " * 500 + b"return 123;}", 100)
+        assert len(result) <= 100 and result.startswith("1: int f()")
+        assert "truncated" in result and result.endswith("return 123;}")
+
+
+def test_clang_file_diagnostics(monkeypatch):
+    from types import SimpleNamespace
+
+    error = SimpleNamespace(severity=3, Error=3, spelling="missing header")
+    index = SimpleNamespace(parse=lambda *a, **kw: SimpleNamespace(diagnostics=[error]))
+    cindex = SimpleNamespace(Index=SimpleNamespace(create=lambda: index), CursorKind=object(),
+                             TranslationUnitLoadError=RuntimeError)
+    monkeypatch.setitem(sys.modules, "clang", SimpleNamespace(cindex=cindex))
+    src = b"int f(){int x=1;return x;}"
+    strict = analyzer.make_analyzer("clang")
+    f = strict.analyze_file(src, "a.c")[0]
+    assert not f.symbols and f.skipped_symbols["x"] == "clang_parse_error:missing header"
+    auto = analyzer.make_analyzer("auto")
+    assert auto.analyze_file(src, "b.c")[0].symbols["v1"].name == "x"
+    assert auto.parse_errors["b.c"] == "clang_parse_error:missing header"
+
+    # Only the failed translation unit falls back. A clean AST still has to agree.
+    index.parse = lambda *a, **kw: SimpleNamespace(
+        diagnostics=[], cursor=SimpleNamespace(walk_preorder=lambda: iter(())))
+    assert auto.analyze_file(src, "c.c")[0].skipped_symbols["x"] == "clang_binding_unconfirmed"
+    assert "c.c" not in auto.parse_errors
+
+
+def test_comments_skip_header_scan(tmp_path, monkeypatch):
+    from semantic import referee
+
+    (tmp_path / "unused.h").write_text("#define F(x) #x\n")
+    (tmp_path / "f.c").write_text("int f(){return 1;}")
+    monkeypatch.setattr(referee, "mask_noncode_bytes", lambda *a, **kw: pytest.fail("header scan"))
+    func, _ = referee.select(tmp_path, ["f.c"], analyzer.FallbackCAnalyzer(), set(), operation="add_comments")
+    assert func.name == "f"
+
+
+def test_preprocess_cache_reuses_only_unchanged_baseline(monkeypatch):
+    from semantic import verify
+    from dynamic import runner
+
+    calls = []
+
+    def fake(argv, directory, timeout, limit):
+        calls.append((directory, argv[1]))
+        return dict(state="exited", exit_code=0, stdout=runner.encode(b"int f(){}"))
+    monkeypatch.setattr(runner, "run_process", fake)
+    config = {"build": {"sources": ["f.c"], "timeout_seconds": 3}}
+    builds = {p: {"argv": ["gcc", p, "./f.c"]} for p in ("normal", "instrumented")}
+    cache = {}
+    for value in (1, 1, 2):
+        raw = f"int f(){{return {value};}}".encode()
+        f = analyzer.FallbackCAnalyzer().analyze_file(raw, "f.c")[0]
+        verify.check_preprocessed("before", "candidate", f, config, builds, baseline_cache=cache)
+    for profile in builds:
+        assert calls.count(("before", profile)) == 2
+        assert calls.count(("candidate", profile)) == 3
+
+
+def test_comment_log_without_attempts(tmp_path):
+    from semantic.report import finish
+
+    result = dict(operation="add_comments", attempts=[], status="DEV_VALIDATED", reason="")
+    finish(tmp_path, result, 0, {})
+    assert (tmp_path / "accepted_comments.jsonl").read_bytes() == b""
+    assert not (tmp_path / "accepted_renames.jsonl").exists()
+
+
+def test_comment_choice_is_ordered_and_skips_later_lexical_reads(tmp_path, monkeypatch):
+    from semantic.referee import select
+
+    (tmp_path / "a.c").write_text("int done(){return 0;}")
+    (tmp_path / "b.c").write_text("int z(){return 0;}\nint a(){return 1;}")
+    (tmp_path / "c.c").write_text("int first(){return 2;}")
+    read = Path.read_bytes
+    visited = []
+
+    def record(path):
+        visited.append(path.name)
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", record)
+    func, plan = select(tmp_path, ["c.c", "b.c", "a.c"], analyzer.FallbackCAnalyzer(),
+                        {("a.c", "done")}, operation="add_comments")
+    assert (func.file_path, plan["function"]) == ("b.c", "a")
+    assert visited == ["a.c", "b.c"]
+
+
+def test_rename_interleaved_references_in_original_coordinates():
+    from semantic.verify import verify_local_edit
+
+    src = (b"int f(){int local_1=0,local_2=1;\n" + b"local_1+=local_2++;\n"*300
+           + b"return local_1;}\nint g(){return 5;}\n")
+    func = analyzer.FallbackCAnalyzer().analyze_file(src, "a.c")[0]
+    plan = dict(function="f", operation="rename_local", source_hash=func.source_sha256,
+                allowed=["v1", "v2"])
+    advice = [dict(symbol="v2", name="idx", evidence="increment"),
+              dict(symbol="v1", name="accumulated_total", evidence="sum")]
+    edited = operator.apply_local_renames(src, func, plan, advice)
+    assert edited.new_source_bytes == src.replace(b"local_1", b"accumulated_total").replace(b"local_2", b"idx")
+    assert verify_local_edit(src, edited.new_source_bytes, func, advice)
+    assert [r["occurrences"] for r in edited.applied_renames] == [301, 302]
+
+
+def test_rename_verification_rejects_prefix_and_suffix_tampering():
+    from semantic.verify import verify_local_edit
+
+    src = b"int prev(){return 1;}\nint f(){int x=2;return x;}\nint next(){return 3;}"
+    func = analyzer.FallbackCAnalyzer().analyze_file(src, "a.c")[1]
+    advice = [dict(symbol="v1", name="value", evidence="return")]
+    edited = src.replace(b"int x=2;return x;", b"int value=2;return value;")
+    assert verify_local_edit(src, edited, func, advice)
+    for original in (b"1", b"2", b"3"):
+        for changed in (b"9", b"19", b""):
+            assert not verify_local_edit(src, edited.replace(original, changed), func, advice)
+
+
+def test_comment_summary_and_first_line_share_offset():
+    from semantic.verify import verify_comment_edit
+
+    raw = b"  int f(){ return 1; }\r\n"
+    f = analyzer.FallbackCAnalyzer().analyze_file(raw, "f.c")[0]
+    plan = dict(operation="add_comments", function="f", source_hash=f.source_sha256)
+    advice = dict(summary="summary", line_comments=[dict(line=1, comment="first")])
+    result = operator.apply_function_comments(raw, f, plan, advice)
+    expected = b"  /* summary */\r\n  /* first */\r\n" + raw
+    assert result.new_source_bytes == expected
+    assert [item["line"] for item in result.applied_comments] == [0, 1]
+    assert verify_comment_edit(raw, expected, f, advice)
+    assert not verify_comment_edit(raw, expected.replace(b"first", b"other"), f, advice)
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r", b"\r\n"])
+def test_line_comment_continuation_preserves_offsets(newline):
+    raw = b"// note\\" + newline + b"int hidden;" + newline + b"int visible; // eof"
+    masked, _ = analyzer.mask_noncode_bytes(raw)
+    assert masked == b" " * 8 + newline + b" " * 11 + newline + b"int visible;" + b" " * 7
+    assert analyzer.strip_comments(raw) == b" " + newline + b"int visible;  "
+
+
+def test_declarator_offsets_and_unfinished_initializers():
+    extract = analyzer.FallbackCAnalyzer._extract_decl_vars
+    stmt = b"  const struct Node *head = pick(a, b), *next = nodes[i, j]"
+    found = extract(stmt)
+    assert [name for name, _, _ in found] == ["head", "next"]
+    for name, start, end in found:
+        assert stmt[start:end] == name.encode("ascii")
+    assert not extract(b"int x = call(1")
+    assert not extract(b"int y = values[index")
+
+
+def test_array_parameters_and_tagged_local_references():
+    raw = (b"int f(int values[8], char names[][4], struct Node *node) {\n"
+           b"    const struct Node *next = node->next;\n"
+           b"    return next->values[0];\n}")
+    func = analyzer.FallbackCAnalyzer().analyze_file(raw, "f.c")[0]
+    assert func.params == {"values", "names", "node"}
+    refs = func.symbols["v1"].ref_spans
+    assert [ref.start for ref in refs] == [raw.index(b"next"), raw.rindex(b"next")]
+
+
+def test_sparse_comment_offsets_with_mixed_newlines():
+    raw = b"int f(){\r\n    int x=1;\n    x++;\r\n    return x;\n}"
+    func = analyzer.FallbackCAnalyzer().analyze_file(raw, "f.c")[0]
+    advice = dict(summary="summary", line_comments=[
+        dict(line=4, comment="return value"), dict(line=1, comment="first"),
+        dict(line=2, comment="initial value")])
+    edits = operator.comment_insertions(raw, func, advice)
+    assert [pos for pos, _, _ in edits] == [0, 0, raw.index(b"    int"), raw.index(b"    return")]
+
+
+def test_expanded_rename_compares_both_sides_of_function():
+    from semantic.verify import _expanded_rename_matches
+
+    before = b"int a;\nint f(){int local_1=0;return local_1;}\nint b;"
+    after = before.replace(b"local_1", b"sum")
+    renames = [dict(old_name="local_1", new_name="sum")]
+    assert _expanded_rename_matches(before, after, "f", renames)
+    for changed in (after[1:], after[:-1], after.replace(b"a;", b"x;"),
+                    after.replace(b"b;", b"c;"), after.replace(b"return sum", b"return local_1")):
+        assert not _expanded_rename_matches(before, changed, "f", renames)
+
+
+def test_rename_selection_keeps_header_context_local_to_each_file(tmp_path):
+    from semantic.referee import select
+
+    (tmp_path / "defs.h").write_bytes(b"#define SHOW(x) #x\n")
+    (tmp_path / "a.c").write_bytes(b"int empty(){return 0;}\n")
+    (tmp_path / "b.c").write_bytes(b"#define PRINT(x) SHOW(x)\nint b(){int x=1;PRINT(x);return x;}\n")
+    (tmp_path / "c.c").write_bytes(b"int c(){int x=1;PRINT(x);return x;}\n")
+    func, plan = select(tmp_path, ["a.c", "b.c", "c.c"], analyzer.FallbackCAnalyzer(), set())
+    assert func.name == "c"
+    assert plan["allowed"] == ["v1"]

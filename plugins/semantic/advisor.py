@@ -3,7 +3,7 @@ import json
 
 from dynamic.controller import reserve_proposal
 from llm import LLMProposer, SEMANTIC_COMMENT_PROMPT, SEMANTIC_RENAME_PROMPT
-from .analyzer import strip_comments, _noncode_spans
+from .analyzer import strip_comments, _may_have_comments, _noncode_spans, _MASK_TABLE
 
 
 DEFAULT_MAX_SOURCE_CHARS = 16000
@@ -24,12 +24,16 @@ def prepare_llm_function_source(source_bytes: bytes, max_chars: int = DEFAULT_MA
 
 def numbered_source(source, limit):
     # Keep physical line numbers stable across multi-line comments and truncation.
-    raw = bytearray(source)
-    for start, end, literal in _noncode_spans(source):
-        if not literal:
-            raw[start:end] = bytes(c if c in (10, 13) else 32 for c in source[start:end])
-    lines = [line.decode("utf-8", "replace") for line in raw.splitlines()]
-    numbered = "\n".join(f"{n}: {line.rstrip()}" for n, line in enumerate(lines, 1))
+    raw = source
+    if _may_have_comments(source):
+        raw = bytearray(source)
+        for start, end, literal in _noncode_spans(source):
+            if not literal:
+                raw[start:end] = source[start:end].translate(_MASK_TABLE)
+    numbered = "\n".join(
+        f"{n}: {line.decode('utf-8', 'replace').rstrip()}"
+        for n, line in enumerate(raw.splitlines(), 1)
+    )
     if len(numbered) <= limit:
         return numbered
     marker = "\n... truncated ...\n"
@@ -37,7 +41,10 @@ def numbered_source(source, limit):
     if room < 2:
         return marker[:max(0, limit)]
     head = room * 3 // 4
-    return numbered[:head] + marker + numbered[-(room-head):].partition("\n")[2]
+    tail = numbered[-(room - head):]
+    if "\n" in tail:
+        tail = tail.partition("\n")[2]
+    return numbered[:head] + marker + tail
 
 
 class BudgetExhausted(RuntimeError):

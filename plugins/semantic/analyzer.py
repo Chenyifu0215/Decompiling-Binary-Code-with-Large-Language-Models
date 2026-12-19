@@ -16,6 +16,7 @@ C_KEYWORDS: Set[str] = frozenset(
     bool byte uchar uint ulong ushort ulonglong longlong
     undefined undefined1 undefined2 undefined4 undefined8 undefined16
     code size_t ssize_t ptrdiff_t intptr_t uintptr_t FILE NULL
+    int8_t uint8_t int16_t uint16_t int32_t uint32_t int64_t uint64_t
     """.split()
 )
 
@@ -26,12 +27,25 @@ GHIDRA_PLACEHOLDER_RE = re.compile(
     r"unaff_[A-Za-z0-9_]+|extraout_[A-Za-z0-9_]+|in_[A-Za-z0-9_]+)$"
 )
 
+_DECL_EXCLUDED = re.compile(rb"\b(?:static|extern|typedef)\b")
+_DECL_PREFIX = re.compile(rb"[\w\s*]+")
+_DECL_DELIMITER = re.compile(rb"[\[\](),]")
+_DECLARATOR = re.compile(rb"[\s*]*([A-Za-z_]\w*)\s*(?:\[[^]]*\]\s*)*")
+_PARAM_ARRAY = re.compile(r"\[[^\]]*\]")
+_PARAM_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
+_STATEMENT_END = re.compile(rb"[{};]")
+_LINE_SPLICE = re.compile(rb"\\\r?\n")
+_LOCAL_DIRECTIVE = re.compile(rb"(?m)^\s*#")
+_ASM_OR_NON_ASCII = re.compile(rb"\b(?:asm|__asm__|__asm)\b|[^\x00-\x7f]")
+_IDENT_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
 _IDENT_RE = re.compile(rb"[A-Za-z_][A-Za-z0-9_]*")
+_TAG_WORDS = (b"struct", b"union", b"enum")
 _DECL_START_WORDS = frozenset(
-    """
+    b"""
     const volatile register auto static signed unsigned short long
     char int float double void _Bool bool byte uchar uint ulong ushort
-    ulonglong longlong size_t ssize_t intptr_t uintptr_t
+    ulonglong longlong size_t ssize_t ptrdiff_t intptr_t uintptr_t
+    int8_t uint8_t int16_t uint16_t int32_t uint32_t int64_t uint64_t FILE
     undefined undefined1 undefined2 undefined4 undefined8 undefined16
     struct union enum
     """.split()
@@ -81,27 +95,33 @@ class SymbolAnalyzer(Protocol):
         ...
 
 
-def _noncode_spans(raw: bytes):
+# Preserve physical line breaks and byte offsets when masking comments/literals.
+_MASK_TABLE = bytes(c if c in (10, 13) else 32 for c in range(256))
+_LINE_END = re.compile(rb"[\r\n]")
+_NONCODE_START = re.compile(rb"""//|/\*|["']""")
+
+
+def _noncode_spans(raw: bytes, *, stop=None):
     """Yield (start, end, is_literal) so comment delimiters inside strings stay intact."""
     i = 0
-    while i < len(raw):
-        start = i
-        if raw.startswith(b"//", i):
-            i += 2
-            while i < len(raw):
-                if raw[i] in (10, 13):
-                    if raw[i - 1] != 92:
-                        break
-                    if raw.startswith(b"\r\n", i):
-                        i += 1
-                i += 1
+    # Bound only the search for new spans. A span crossing stop must stay intact.
+    endpos = len(raw) if stop is None else stop
+    while match := _NONCODE_START.search(raw, i, endpos):
+        start, i = match.span()
+        if match[0] == b"//":
+            while newline := _LINE_END.search(raw, i):
+                i = newline.start()
+                if raw[i - 1] != 92:
+                    break
+                i += 2 if raw.startswith(b"\r\n", i) else 1
+            else:
+                i = len(raw)
             yield start, i, False
-        elif raw.startswith(b"/*", i):
-            end = raw.find(b"*/", i + 2)
+        elif match[0] == b"/*":
+            end = raw.find(b"*/", i)
             i = len(raw) if end < 0 else end + 2
             yield start, i, False
-        elif raw[i] in (34, 39):
-            i += 1
+        else:
             while i < len(raw):
                 cur = raw[i]
                 i += 1
@@ -110,12 +130,16 @@ def _noncode_spans(raw: bytes):
                 elif cur == raw[start]:
                     break
             yield start, i, True
-        else:
-            i += 1
+
+
+def _may_have_comments(raw: bytes) -> bool:
+    return b"//" in raw or b"/*" in raw
 
 
 def strip_comments(raw: bytes) -> bytes:
     """Compact comments for the model without joining adjacent tokens."""
+    if not _may_have_comments(raw):
+        return raw
     out = bytearray()
     pos = 0
     for start, end, literal in _noncode_spans(raw):
@@ -132,9 +156,15 @@ _DEFINE = re.compile(rb"[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(?:\(([^)]*)\))?(
 
 def mask_noncode_bytes(raw: bytes, *, dependencies=None, sensitive=None) -> Tuple[bytes, Set[str]]:
     """Mask non-code at fixed byte offsets. Only actual macro names enter macros."""
-    out = bytearray(raw)
+    out = None
     for start, end, _ in _noncode_spans(raw):
-        out[start:end] = re.sub(rb"[^\r\n]", b" ", raw[start:end])
+        if out is None:
+            out = bytearray(raw)
+        out[start:end] = raw[start:end].translate(_MASK_TABLE)
+    if b"#" not in (out if out is not None else raw):
+        return (bytes(out) if out is not None else raw), set()
+    if out is None:
+        out = bytearray(raw)
     macros = set()
     pos = 0
     directive = bytearray()
@@ -166,6 +196,8 @@ def mask_noncode_bytes(raw: bytes, *, dependencies=None, sensitive=None) -> Tupl
 def sensitive_wrappers(sensitive, dependencies):
     """Propagate stringification/pasting through aliases and forwarding macros."""
     wrappers = set(sensitive)
+    if not wrappers:
+        return wrappers
     pending = list(sensitive)
     callers = {}
     for macro, refs in dependencies.items():
@@ -229,7 +261,7 @@ def _prev_nonspace_bytes(masked: bytes, idx: int) -> bytes:
         j -= 1
     if j < 0:
         return b""
-    if j >= 1 and masked[j - 1 : j + 1] == b"->":
+    if masked[j] == 62 and j and masked[j - 1] == 45:  # ->
         return b"->"
     return masked[j : j + 1]
 
@@ -259,15 +291,20 @@ class FallbackCAnalyzer:
         file_path: str,
         compile_args: Optional[List[str]] = None,
     ) -> List[FunctionAnalysis]:
-        source_sha = hashlib.sha256(source_bytes).hexdigest()
+        if b"{" not in source_bytes or b"}" not in source_bytes:
+            return []
         dependencies = {}
         sensitive = set()
         masked, macros = mask_noncode_bytes(source_bytes, dependencies=dependencies, sensitive=sensitive)
+        functions = self._find_functions(masked)
+        if not functions:
+            return []
+        source_sha = hashlib.sha256(source_bytes).hexdigest()
         sensitive = sensitive_wrappers(sensitive, dependencies)
         file_idents = {m.group(0).decode("ascii") for m in _IDENT_RE.finditer(masked)}
         results: List[FunctionAnalysis] = []
 
-        for func_name, header_start, param_bytes, body_start, body_end in self._find_functions(masked):
+        for func_name, header_start, param_bytes, body_start, body_end in functions:
             params = self._parse_param_names(param_bytes)
             analysis = self._analyze_function(
                 func_name=func_name,
@@ -282,9 +319,11 @@ class FallbackCAnalyzer:
                 macros=macros,
             )
             # Line splicing, local directives and inline assembly defeat lexical binding.
-            raw_body = source_bytes[body_start:body_end]
-            if (re.search(rb"\\\r?\n", raw_body) or re.search(rb"(?m)^\s*#", raw_body)
-                    or re.search(rb"\b(?:asm|__asm__|__asm)\b|[^\x00-\x7f]", masked[body_start:body_end])):
+            if analysis.symbols and (
+                _LINE_SPLICE.search(source_bytes, body_start, body_end)
+                or _LOCAL_DIRECTIVE.search(source_bytes, body_start, body_end)
+                or _ASM_OR_NON_ASCII.search(masked, body_start, body_end)
+            ):
                 for binding in analysis.symbols.values():
                     analysis.skipped_symbols[binding.name] = "unsupported_preprocessing_or_assembly"
                 analysis.symbols.clear()
@@ -295,55 +334,54 @@ class FallbackCAnalyzer:
     def _find_functions(self, masked: bytes) -> List[Tuple[str, int, bytes, int, int]]:
         """查找顶层函数定义，返回 (name, header_start, param_bytes, body_open_idx, body_close_idx)。"""
         out: List[Tuple[str, int, bytes, int, int]] = []
-        n = len(masked)
         depth = 0
-        i = 0
-        while i < n:
-            ch = masked[i]
-            if ch == 123:  # '{'
+        for brace in re.finditer(rb"[{}]", masked):
+            if brace[0] == b"{":
                 if depth == 0:
-                    # 向前寻找最近的 ')' 及其匹配的 '('
-                    j = i - 1
-                    while j >= 0 and masked[j] in (32, 9, 10, 13):
-                        j -= 1
-                    if j >= 0 and masked[j] == 41:  # ')'
-                        p_depth = 1
-                        k = j - 1
-                        while k >= 0 and p_depth > 0:
-                            if masked[k] == 41:
-                                p_depth += 1
-                            elif masked[k] == 40:
-                                p_depth -= 1
-                            k -= 1
-                        open_paren = k + 1
-                        if p_depth == 0:
-                            # 查找 '(' 前的函数名
-                            before = masked[:open_paren].rstrip(b" \t\r\n")
-                            m = re.search(rb"([A-Za-z_][A-Za-z0-9_]*)$", before)
-                            if m:
-                                fname = m.group(1).decode("ascii")
-                                if fname not in C_KEYWORDS:
-                                    # 找匹配的 '}'
-                                    b_depth = 1
-                                    end = i + 1
-                                    while end < n and b_depth > 0:
-                                        if masked[end] == 123:
-                                            b_depth += 1
-                                        elif masked[end] == 125:
-                                            b_depth -= 1
-                                        end += 1
-                                    if b_depth == 0:
-                                        # 向前定位声明行首
-                                        line_start = max(masked.rfind(c, 0, m.start()) for c in (b";", b"}")) + 1
-                                        while masked[line_start] in b" \t\r\n":
-                                            line_start += 1
-                                        out.append((fname, line_start, masked[open_paren + 1 : j], i, end))
-                                        i = end
-                                        continue
+                    body_start = brace.start()
                 depth += 1
-            elif ch == 125:  # '}'
-                depth = max(0, depth - 1)
-            i += 1
+                continue
+            if not depth:
+                continue
+            depth -= 1
+            if depth:
+                continue
+
+            # Only a complete top-level block can be a function definition.
+            param_end = body_start - 1
+            while param_end >= 0 and masked[param_end] in b" \t\r\n":
+                param_end -= 1
+            if param_end < 0 or masked[param_end] != 41:
+                continue
+            level = 1
+            opening = param_end
+            while opening and level:
+                opening -= 1
+                if masked[opening] == 41:
+                    level += 1
+                elif masked[opening] == 40:
+                    level -= 1
+            if level:
+                continue
+
+            # Only inspect the identifier next to '(', never rescan earlier functions.
+            name_end = opening
+            while name_end and masked[name_end - 1] in b" \t\r\n":
+                name_end -= 1
+            name_start = name_end
+            while name_start and masked[name_start - 1] in _IDENT_BYTES:
+                name_start -= 1
+            match = _IDENT_RE.search(masked, name_start, name_end)
+            if not match:
+                continue
+            name = match[0].decode("ascii")
+            if name in C_KEYWORDS:
+                continue
+            header = masked.rfind(b"}", 0, match.start()) + 1
+            header = max(header, masked.rfind(b";", header, match.start()) + 1)
+            while masked[header] in b" \t\r\n":
+                header += 1
+            out.append((name, header, masked[opening + 1:param_end], body_start, brace.end()))
         return out
 
     @staticmethod
@@ -357,10 +395,11 @@ class FallbackCAnalyzer:
             if not part or part == "...":
                 continue
             # 取最后一个非数组下标的标识符作为形参名
-            part = re.sub(r"\[[^\]]*\]", "", part).strip()
-            m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)$", part)
-            if m and m.group(1) not in C_KEYWORDS:
-                params.add(m.group(1))
+            if "[" in part:
+                part = _PARAM_ARRAY.sub("", part).strip()
+            m = _PARAM_NAME.search(part)
+            if m and m[0] not in C_KEYWORDS:
+                params.add(m[0])
         return params
 
     def _analyze_function(
@@ -378,9 +417,6 @@ class FallbackCAnalyzer:
         macros: Set[str],
     ) -> FunctionAnalysis:
         body = masked[body_start:body_end]
-        # A typedef-based pointer declaration in a nested block can shadow a local.
-        ambiguous = {m.start(1) for m in re.finditer(
-            rb"(?:[;{}(])\s*(?!return\b)\w+(?:\s+\w+)*\s*\*+\s*([a-zA-Z_]\w*)\s*(?=[,;=\[])", body)}
         # 按语句扫描顶层与嵌套块的局部声明；同时检测同名遮蔽
         decl_counts: Dict[str, int] = {}
         first_decl_span: Dict[str, ByteSpan] = {}
@@ -389,7 +425,8 @@ class FallbackCAnalyzer:
         # 简易语句切分：追踪花括号深度
         depth = 0
         stmt_start = 1  # 跳过函数体开头的 '{'
-        for idx in range(1, len(body) - 1):
+        for delimiter in _STATEMENT_END.finditer(body, 1, len(body) - 1):
+            idx = delimiter.start()
             ch = body[idx]
             if ch == 123:  # '{'
                 depth += 1
@@ -422,6 +459,23 @@ class FallbackCAnalyzer:
             else:
                 eligible_names.append(name)
 
+        analysis = FunctionAnalysis(
+            name=func_name,
+            file_path=file_path,
+            source_sha256=source_sha,
+            func_span=ByteSpan(header_start, body_end),
+            params=params,
+            visible_identifiers=file_idents,
+            macros=macros,
+            skipped_symbols=skipped,
+        )
+
+        if not eligible_names:
+            return analysis
+
+        # A typedef-based pointer declaration in a nested block can shadow a local.
+        ambiguous = {m.start(1) for m in re.finditer(
+            rb"(?:[;{}(])\s*(?!return\b)\w+(?:\s+\w+)*\s*\*+\s*([a-zA-Z_]\w*)\s*(?=[,;=\[])", body)}
         # 收集函数体内的全部安全绑定引用位置
         refs: Dict[str, List[ByteSpan]] = {name: [] for name in eligible_names}
         for m in _IDENT_RE.finditer(body):
@@ -441,10 +495,10 @@ class FallbackCAnalyzer:
             if abs_start != first_decl_span[ident].start:
                 # Scan backwards only over the immediate token, even for huge functions.
                 j = m.start()
-                while j and body[j - 1:j].isspace():
+                while j and body[j - 1] in b" \t\r\n\v\f":
                     j -= 1
                 k = j
-                while k and (body[k - 1:k].isalnum() or body[k - 1] == 95):
+                while k and body[k - 1] in _IDENT_BYTES:
                     k -= 1
                 if m.start() in ambiguous or (k < j and body[k:j] not in (b"return", b"case")):
                     skipped[ident] = "possible_shadow_or_label"
@@ -458,18 +512,15 @@ class FallbackCAnalyzer:
                 continue
             refs[ident].append(ByteSpan(abs_start, abs_end))
 
-        symbols: Dict[str, LocalSymbolBinding] = {}
-        counter = 1
         for name in eligible_names:
             if name in skipped:
                 continue
-            spans = sorted(refs[name], key=lambda s: s.start)
+            spans = refs[name]  # finditer already visits offsets in ascending order.
             if not spans:
                 skipped[name] = "no_bound_references"
                 continue
-            sym_id = f"v{counter}"
-            counter += 1
-            symbols[sym_id] = LocalSymbolBinding(
+            sym_id = f"v{len(analysis.symbols) + 1}"
+            analysis.symbols[sym_id] = LocalSymbolBinding(
                 symbol_id=sym_id,
                 name=name,
                 decl_span=first_decl_span[name],
@@ -477,17 +528,7 @@ class FallbackCAnalyzer:
                 is_placeholder=bool(GHIDRA_PLACEHOLDER_RE.match(name)),
             )
 
-        return FunctionAnalysis(
-            name=func_name,
-            file_path=file_path,
-            source_sha256=source_sha,
-            func_span=ByteSpan(header_start, body_end),
-            params=params,
-            visible_identifiers=file_idents,
-            macros=macros,
-            symbols=symbols,
-            skipped_symbols=skipped,
-        )
+        return analysis
 
     @staticmethod
     def _extract_decl_vars(stmt: bytes) -> List[Tuple[str, int, int]]:
@@ -498,66 +539,66 @@ class FallbackCAnalyzer:
         first_m = _IDENT_RE.match(stripped)
         if not first_m:
             return []
-        first_word = first_m.group(0).decode("ascii")
+        first_word = first_m[0]
         if first_word not in _DECL_START_WORDS:
             return []
         # 排除控制流关键字或函数调用语句
-        if re.search(rb"\b(static|extern|typedef)\b", stripped):
+        if _DECL_EXCLUDED.search(stripped):
             return []
 
         lead_offset = len(stmt) - len(stripped)
         # 跳过前导类型修饰符与 struct/union/enum 标签名
-        pos = 0
-        words = list(_IDENT_RE.finditer(stripped))
-        if len(words) < 2:
-            return []
-        idx = 0
-        while idx < len(words):
-            w = words[idx].group(0).decode("ascii")
-            if w in ("struct", "union", "enum"):
-                idx += 2  # 跳过 struct Foo
-                continue
-            if w in _DECL_START_WORDS:
-                idx += 1
-                continue
-            break
-        if idx >= len(words):
+        words = _IDENT_RE.finditer(stripped, first_m.end())
+        if first_word in _TAG_WORDS:
+            next(words, None)
+        for word in words:
+            name = word[0]
+            if name in _TAG_WORDS:
+                next(words, None)
+            elif name not in _DECL_START_WORDS:
+                decl_region_start = word.start()
+                break
+        else:
             return []
 
         # 剩余部分按顶层逗号拆分成声明器（忽略初始化表达式与括号内部）
-        decl_region_start = words[idx].start()
-        if not re.fullmatch(rb"[\w\s*]+", stripped[:decl_region_start]):
+        if not _DECL_PREFIX.fullmatch(stripped, 0, decl_region_start):
             return []
         tail = stripped[decl_region_start:]
         found: List[Tuple[str, int, int]] = []
-        p_depth = b_depth = 0
-        part_start = 0
-        for i in range(len(tail) + 1):
-            ch = tail[i] if i < len(tail) else 44  # 末尾视作逗号
-            if ch == 40:
-                p_depth += 1
-            elif ch == 41:
-                p_depth = max(0, p_depth - 1)
-            elif ch == 91:
-                b_depth += 1
-            elif ch == 93:
-                b_depth = max(0, b_depth - 1)
-            elif ch == 44 and p_depth == 0 and b_depth == 0:
-                chunk = tail[part_start:i]
-                # 截取 '=' 之前的声明符部分
-                eq_pos = chunk.find(b"=")
-                lhs = chunk if eq_pos == -1 else chunk[:eq_pos]
-                # 忽略函数指针声明等复杂声明符（包含 '('）
-                if b"(" not in lhs:
-                    m_var = _IDENT_RE.search(lhs)
-                    if m_var and re.fullmatch(rb"[\s*]*[A-Za-z_]\w*\s*(?:\[[^]]*\]\s*)*", lhs):
-                        vname = m_var.group(0).decode("ascii")
-                        if vname not in C_KEYWORDS:
-                            rel_s = lead_offset + decl_region_start + part_start + m_var.start()
-                            rel_e = lead_offset + decl_region_start + part_start + m_var.end()
-                            found.append((vname, rel_s, rel_e))
-                part_start = i + 1
+        for start, end in _declarator_ranges(tail):
+            eq = tail.find(b"=", start, end)
+            lhs = tail[start:end if eq < 0 else eq]
+            if b"(" in lhs:
+                continue
+            match = _DECLARATOR.fullmatch(lhs)
+            if not match:
+                continue
+            name = match[1].decode("ascii")
+            if name not in C_KEYWORDS:
+                base = lead_offset + decl_region_start + start
+                found.append((name, base + match.start(1), base + match.end(1)))
         return found
+
+
+def _declarator_ranges(tail: bytes):
+    """Split on top-level commas, ignoring calls and array dimensions."""
+    start = parens = brackets = 0
+    for token in _DECL_DELIMITER.finditer(tail):
+        ch = token[0]
+        if ch == b"(":
+            parens += 1
+        elif ch == b")":
+            parens = max(0, parens - 1)
+        elif ch == b"[":
+            brackets += 1
+        elif ch == b"]":
+            brackets = max(0, brackets - 1)
+        elif not parens and not brackets:
+            yield start, token.start()
+            start = token.end()
+    if not parens and not brackets:
+        yield start, len(tail)
 
 
 class ClangASTAnalyzer(FallbackCAnalyzer):
@@ -565,7 +606,7 @@ class ClangASTAnalyzer(FallbackCAnalyzer):
 
     backend_name = "clang_ast"
 
-    def __init__(self):
+    def __init__(self, *, fallback_on_error: bool = False):
         from clang import cindex
 
         try:
@@ -573,22 +614,38 @@ class ClangASTAnalyzer(FallbackCAnalyzer):
         except cindex.LibclangError as exc:
             raise ImportError("libclang unavailable") from exc
         self.kind = cindex.CursorKind
+        self.fallback_on_error = fallback_on_error
+        self.parse_errors = {}
+        self._load_error = getattr(cindex, "TranslationUnitLoadError", ())
 
     def analyze_file(self, source_bytes, file_path, compile_args=None):
         functions = super().analyze_file(source_bytes, file_path)
-        unit = self.index.parse(file_path, args=["-x", "c", *(compile_args or [])],
-                                unsaved_files=[(file_path, source_bytes)])
+        try:
+            unit = self.index.parse(file_path, args=["-x", "c", *(compile_args or [])],
+                                    unsaved_files=[(file_path, source_bytes)])
+            error = next((d for d in unit.diagnostics if d.severity >= d.Error), None)
+        except self._load_error as exc:
+            error = exc
+        if error is not None:
+            message = str(getattr(error, "spelling", error)).splitlines()
+            reason = "clang_parse_error:" + (message[0][:160] if message else "unknown")
+            self.parse_errors[file_path] = reason
+            if not self.fallback_on_error:
+                for func in functions:
+                    for symbol in func.symbols.values():
+                        func.skipped_symbols[symbol.name] = reason
+                    func.symbols.clear()
+            return functions
         offsets = {}
-        if not any(d.severity >= d.Error for d in unit.diagnostics):
-            for cursor in unit.cursor.walk_preorder():
-                if str(cursor.location.file) != file_path:
-                    continue
-                if cursor.kind == self.kind.VAR_DECL:
-                    offsets[cursor.location.offset] = {cursor.location.offset}
-                elif cursor.kind == self.kind.DECL_REF_EXPR and cursor.referenced:
-                    key = cursor.referenced.location.offset
-                    if key in offsets:
-                        offsets[key].add(cursor.location.offset)
+        for cursor in unit.cursor.walk_preorder():
+            if str(cursor.location.file) != file_path:
+                continue
+            if cursor.kind == self.kind.VAR_DECL:
+                offsets[cursor.location.offset] = {cursor.location.offset}
+            elif cursor.kind == self.kind.DECL_REF_EXPR and cursor.referenced:
+                key = cursor.referenced.location.offset
+                if key in offsets:
+                    offsets[key].add(cursor.location.offset)
         for func in functions:
             for key, symbol in list(func.symbols.items()):
                 if offsets.get(symbol.decl_span.start) != {s.start for s in symbol.ref_spans}:
@@ -600,7 +657,7 @@ class ClangASTAnalyzer(FallbackCAnalyzer):
 def make_analyzer(name):
     if name in ("clang", "auto"):
         try:
-            return ClangASTAnalyzer()
+            return ClangASTAnalyzer(fallback_on_error=(name == "auto"))
         except (ImportError, OSError):
             pass
     return FallbackCAnalyzer()
