@@ -623,6 +623,7 @@ def test_comment_without_locals_and_unsafe_positions(tmp_path):
 
 @pytest.mark.parametrize("definition,call", [
     ("#define STR(x) #x", "STR(local_1)"),
+    ("#define STR(x) #x", "STR \n (nested((local_1)))"),
     ("#define CAT(a,b) a ## b", "CAT(prefix_,local_1)"),
     ("#define CAT(a,b) a ## b", "CAT(local_1,_suffix)"),
     ("#define STR(x) # x\n#define SHOW(y) STR(y)", "SHOW((local_1 + 1))"),
@@ -907,3 +908,27 @@ def test_rename_selection_keeps_header_context_local_to_each_file(tmp_path):
     func, plan = select(tmp_path, ["a.c", "b.c", "c.c"], analyzer.FallbackCAnalyzer(), set())
     assert func.name == "c"
     assert plan["allowed"] == ["v1"]
+
+
+def test_comment_line_count_handles_partial_crlf_and_mixed_endings():
+    raw = b"a\r\nb\rc\n\nd\r\n"
+    for start in range(len(raw) + 1):
+        for end in range(start, len(raw) + 1):
+            span = analyzer.ByteSpan(start, end)
+            assert analyzer._line_count(raw, span) == len(raw[start:end].splitlines())
+
+
+def test_numbered_source_preserves_tail_numbers_after_skipping_middle():
+    from semantic.advisor import numbered_source
+
+    raw = b"first\r\n" + b"\n" * 500 + b"/* hidden\ntext */\nlast"
+    result = numbered_source(raw, 100)
+    assert len(result) <= 100
+    assert result.startswith("1: first\n2: ")
+    assert "... truncated ..." in result
+    assert result.endswith("503: \n504: last")
+
+
+def test_sensitive_macro_cycle_and_shared_dependency():
+    deps = {"A": {"B", "STR"}, "B": {"A"}, "C": {"A", "B"}, "D": {"unused"}}
+    assert analyzer.sensitive_wrappers({"STR"}, deps) == {"STR", "A", "B", "C"}

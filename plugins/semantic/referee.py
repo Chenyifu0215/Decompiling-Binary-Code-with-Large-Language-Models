@@ -1,5 +1,5 @@
 """Plan one operation against the exact version currently in best/source."""
-from .analyzer import FallbackCAnalyzer, mask_noncode_bytes, protect_macro_references, sensitive_wrappers
+from .analyzer import FallbackCAnalyzer, _line_count, mask_noncode_bytes, protect_macro_references, sensitive_wrappers
 
 
 def build_analyzer_args(source, build_config=None):
@@ -38,8 +38,7 @@ def select(source, files, analyzer, processed, build_config=None, operation="ren
             if operation == "add_comments":
                 key = (func.file_path, func.name)
                 if best_key is None or key < best_key:
-                    span = func.func_span
-                    lines = len(raw[span.start:span.end].splitlines())
+                    lines = _line_count(raw, func.func_span)
                     best, best_key = func, key
                 continue
             if not func.symbols:

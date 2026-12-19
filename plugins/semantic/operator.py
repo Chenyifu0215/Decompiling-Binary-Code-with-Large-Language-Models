@@ -4,7 +4,7 @@ from itertools import islice
 import re
 from typing import Dict, List, Optional, Tuple
 
-from .analyzer import C_KEYWORDS, GHIDRA_PLACEHOLDER_RE, FunctionAnalysis, mask_noncode_bytes
+from .analyzer import C_KEYWORDS, GHIDRA_PLACEHOLDER_RE, FunctionAnalysis, _line_count, mask_noncode_bytes
 
 VALID_LOCAL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
 
@@ -265,7 +265,7 @@ def apply_function_comments(source_bytes, func, plan, advice):
     if (plan.get("operation") != "add_comments" or plan.get("function") != func.name
             or plan.get("file", func.file_path) != func.file_path):
         raise ValueError("comment plan mismatch")
-    line_count = len(source_bytes[func.func_span.start:func.func_span.end].splitlines())
+    line_count = _line_count(source_bytes, func.func_span)
     if plan.get("line_count", line_count) != line_count:
         raise ValueError("comment plan line count mismatch")
     edits = comment_insertions(source_bytes, func, advice)

@@ -58,6 +58,18 @@ class ByteSpan:
     end: int
 
 
+def _line_count(source: bytes, span: ByteSpan) -> int:
+    """Count physical lines as bytes.splitlines() does, without copying the span."""
+    start, end, _ = slice(span.start, span.end).indices(len(source))
+    if start >= end:
+        return 0
+    count = source.count(b"\n", start, end)
+    cr = source.count(b"\r", start, end)
+    if cr:
+        count += cr - source.count(b"\r\n", start, end)
+    return count + (source[end - 1] not in b"\r\n")
+
+
 @dataclass
 class LocalSymbolBinding:
     symbol_id: str                 # 仅在当前快照+函数内有效的稳定 ID，如 "v1"
@@ -202,7 +214,7 @@ def sensitive_wrappers(sensitive, dependencies):
     callers = {}
     for macro, refs in dependencies.items():
         for ref in refs:
-            callers.setdefault(ref, set()).add(macro)
+            callers.setdefault(ref, []).append(macro)
     while pending:
         for caller in callers.get(pending.pop(), ()):
             if caller not in wrappers:
@@ -211,14 +223,17 @@ def sensitive_wrappers(sensitive, dependencies):
     return wrappers
 
 
+_MACRO_TOKEN = re.compile(rb"[A-Za-z_]\w*(?:\s*\()?|[()]")
+
+
 def _macro_arguments(masked, span, sensitive):
     """Conservatively protect identifiers in the entire argument list, including nested expressions."""
     if not sensitive:
         return
     depth = 0
-    for match in re.finditer(rb"[A-Za-z_]\w*\s*\(|[A-Za-z_]\w*|[()]", masked[span.start:span.end]):
+    for match in _MACRO_TOKEN.finditer(masked, span.start, span.end):
         token = match[0]
-        if token.endswith(b"("):
+        if token[-1] == 40:  # opening parenthesis
             name = token[:-1].rstrip().decode()
             if depth:
                 if name:
@@ -238,14 +253,15 @@ def protect_macro_references(func, masked, dependencies, sensitive):
     if not dependencies and not sensitive:
         return
     span = func.func_span
-    pending = {m[0].decode() for m in _IDENT_RE.finditer(masked, span.start, span.end)}
     captured = set(_macro_arguments(masked, span, sensitive))
-    while pending:
-        name = pending.pop()
-        for ref in dependencies.get(name, ()):
-            if ref not in captured:
-                captured.add(ref)
-                pending.add(ref)
+    if dependencies:
+        pending = {m[0].decode() for m in _IDENT_RE.finditer(masked, span.start, span.end)}
+        while pending:
+            name = pending.pop()
+            for ref in dependencies.get(name, ()):
+                if ref not in captured:
+                    captured.add(ref)
+                    pending.add(ref)
     if not captured:
         return
     func.visible_identifiers = func.visible_identifiers | captured

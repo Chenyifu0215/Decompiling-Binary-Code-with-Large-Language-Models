@@ -1,4 +1,5 @@
 """Advisors return data only. No access to evaluation cases or file writes."""
+from itertools import chain
 import json
 
 from dynamic.controller import reserve_proposal
@@ -30,9 +31,19 @@ def numbered_source(source, limit):
         for start, end, literal in _noncode_spans(source):
             if not literal:
                 raw[start:end] = source[start:end].translate(_MASK_TABLE)
+    lines = raw.splitlines()
+    # Even an empty numbered line takes at least four characters including
+    # its newline. Lines beyond both windows cannot survive truncation.
+    window = max(1, limit // 4 + 1)
+    if len(lines) > 2 * window:
+        rows = chain(enumerate(lines[:window], 1),
+                     enumerate(lines[-window:], len(lines) - window + 1))
+    else:
+        rows = enumerate(lines, 1)
+    del lines
     numbered = "\n".join(
         f"{n}: {line.decode('utf-8', 'replace').rstrip()}"
-        for n, line in enumerate(raw.splitlines(), 1)
+        for n, line in rows
     )
     if len(numbered) <= limit:
         return numbered
