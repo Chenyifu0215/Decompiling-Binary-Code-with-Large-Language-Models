@@ -932,3 +932,15 @@ def test_numbered_source_preserves_tail_numbers_after_skipping_middle():
 def test_sensitive_macro_cycle_and_shared_dependency():
     deps = {"A": {"B", "STR"}, "B": {"A"}, "C": {"A", "B"}, "D": {"unused"}}
     assert analyzer.sensitive_wrappers({"STR"}, deps) == {"STR", "A", "B", "C"}
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n", b"\r"])
+def test_last_directive_keeps_all_continuations(newline):
+    lines = [b"#define BASE 1", b"#define ADD(x) \\", b"  ((x) + \\", b"   BASE)"]
+    prefix = newline.join(lines) + newline
+    code = b"int f(){return ADD(2);}"
+    dependencies = {}
+    masked, names = analyzer.mask_noncode_bytes(prefix + code, dependencies=dependencies)
+    assert names == {"BASE", "ADD"}
+    assert dependencies == {"ADD": {"BASE"}}
+    assert masked == b"".join(b" " * len(line) + newline for line in lines) + code

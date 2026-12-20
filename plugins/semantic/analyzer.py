@@ -173,7 +173,8 @@ def mask_noncode_bytes(raw: bytes, *, dependencies=None, sensitive=None) -> Tupl
         if out is None:
             out = bytearray(raw)
         out[start:end] = raw[start:end].translate(_MASK_TABLE)
-    if b"#" not in (out if out is not None else raw):
+    last_hash = (out if out is not None else raw).rfind(b"#")
+    if last_hash < 0:
         return (bytes(out) if out is not None else raw), set()
     if out is None:
         out = bytearray(raw)
@@ -200,6 +201,9 @@ def mask_noncode_bytes(raw: bytes, *, dependencies=None, sensitive=None) -> Tupl
                         free = set(_IDENT_RE.findall(match[3])) - params
                         if free:
                             dependencies.setdefault(name, set()).update(t.decode() for t in free)
+                # Only skip the remaining code after the last directive is complete.
+                if end > last_hash:
+                    break
                 directive.clear()
         pos = end
     return bytes(out), macros
